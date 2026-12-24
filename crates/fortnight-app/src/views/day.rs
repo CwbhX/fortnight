@@ -607,14 +607,11 @@ impl DayView {
         } else if self.notes_edited.is_none() {
             // Unsaved typing wins over what is stored. Compared trimmed at
             // both ends, as `main.rs` saves them, so an autosave of notes
-            // with leading blank space doesn't rewrite the editor.
-            // Either as stored (an empty `1. ` item at the end is saved
-            // as `1.`) or as the editor writes them (old Markdown tidied).
+            // with leading blank space (or an empty `1. ` item at the end)
+            // doesn't rewrite the editor.
             let stored = day_notes(&data, data.day);
-            let shown = self.notes.text();
-            let tidied = rich_notes::Content::with_text(&stored);
-            if shown.trim() != stored.trim() && shown.trim() != tidied.text().trim() {
-                self.notes = tidied;
+            if self.notes.text().trim() != stored.trim() {
+                self.notes = rich_notes::Content::with_text(&stored);
             }
         }
         let placement = Placement::new(&data);
@@ -841,10 +838,9 @@ impl DayView {
             }
             Message::EditDayNotes(action) => {
                 let format = matches!(action, rich_notes::Action::Format(_));
-                if action.is_edit() {
+                if self.notes.perform(action) {
                     self.notes_edited = Some(Instant::now());
                 }
-                self.notes.perform(action);
                 match self.notes.take_focus() {
                     Some(rich_notes::Focus::LinkPrompt) => Action::Focus(NOTES_LINK_ID),
                     // A toolbar click took the focus away.
@@ -2478,6 +2474,16 @@ mod tests {
         assert_eq!(form.title, "typed");
         view.on_key(NavKey::Close);
         assert!(view.editing.is_none());
+    }
+
+    /// Opening and closing the link prompt is no edit: nothing to save.
+    #[test]
+    fn the_link_prompt_alone_saves_nothing() {
+        use rich_notes::Action as A;
+        let mut view = loaded(vec![]);
+        view.update(Message::EditDayNotes(A::Format(rich_notes::Command::Link)));
+        view.update(Message::EditDayNotes(A::LinkCancel));
+        assert!(!view.notes_pending());
     }
 
     /// `main.rs` saves notes trimmed at both ends; the reload after that

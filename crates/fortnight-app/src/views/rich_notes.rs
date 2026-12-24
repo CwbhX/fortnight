@@ -11,8 +11,17 @@
 //! - `**bold**`, `*italic*`, `<u>underline</u>` (`_italic_` and
 //!   `__bold__` are read too);
 //! - links `[text](url)`, and bare web addresses;
-//! - lists: `• ` bullets, `- ` dashes and `1. ` numbers (renumbered from 1
-//!   on writing), two spaces per level of indentation.
+//! - lists: `• ` bullets, `- ` dashes and `1. ` numbers, two spaces per
+//!   level of indentation;
+//! - code between two lines of ```` ``` ````, whose characters all stand for
+//!   themselves.
+//!
+//! A line is written back exactly as it was read until something in it
+//! changes ([`Block`]'s `source`), so opening notes, or editing another
+//! line, changes nothing. Only a changed line is written the editor's own
+//! way. A number is the one that was written ("14. November" keeps its 14);
+//! items that count on from the one above go on doing so as lines come and
+//! go ([`renumber`]).
 //!
 //! Editing: `⌘B` / `⌘I` / `⌘U` (or `Ctrl`) toggle the style of the
 //! selection, or of what is typed next; `⌘K` asks for a link address
@@ -100,6 +109,9 @@ pub enum List {
 /// The deepest indentation.
 const MAX_INDENT: u8 = 6;
 
+/// The highest number an item can have: more digits don't read as one.
+const MAX_NUMBER: u32 = 999_999_999;
+
 /// A line of the notes: a paragraph or a list item.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Block {
@@ -107,6 +119,14 @@ pub struct Block {
     /// Levels of indentation (two spaces each in Markdown).
     pub indent: u8,
     cells: Vec<Cell>,
+    /// A numbered item's number; `None` until [`renumber`] gives a new
+    /// item one.
+    number: Option<u32>,
+    /// The number counts on from the item above (else it is its own).
+    counts_on: bool,
+    /// The line this was read from. It is written back as it was while it
+    /// still reads as this block ([`write()`]).
+    source: Option<Arc<str>>,
 }
 
 impl Block {
@@ -129,6 +149,44 @@ impl Block {
             }
         }
         out
+    }
+
+    /// Changes the indentation. A number counting on from the item above
+    /// starts afresh among its new neighbours; one of its own stays.
+    fn set_indent(&mut self, indent: u8) {
+        if indent != self.indent && self.counts_on {
+            self.number = None;
+        }
+        self.indent = indent;
+    }
+
+    /// The character places a cursor may stand at, the start and end
+    /// included: between what reads as one character (an emoji of several,
+    /// a letter and its accent), as iced's text inputs split them.
+    fn stops(&self) -> Vec<usize> {
+        let value = text_input::Value::new(&self.plain());
+        let mut stops = vec![0];
+        let mut col = 0;
+        for i in 0..value.len() {
+            col += value.select(i, i + 1).to_string().chars().count();
+            stops.push(col);
+        }
+        stops
+    }
+
+    /// The nearest [stop](Self::stops) before `col`.
+    fn stop_before(&self, col: usize) -> usize {
+        let stops = self.stops();
+        stops.into_iter().rfind(|&s| s < col).unwrap_or(0)
+    }
+
+    /// The nearest [stop](Self::stops) after `col`.
+    fn stop_after(&self, col: usize) -> usize {
+        let stops = self.stops();
+        stops
+            .into_iter()
+            .find(|&s| s > col)
+            .unwrap_or_else(|| self.len())
     }
 }
 
@@ -194,8 +252,9 @@ pub enum Action {
 }
 
 impl Action {
-    /// Whether the action can change the notes.
-    pub fn is_edit(&self) -> bool {
+    /// Whether the action can change the notes ([`Content::perform`] says
+    /// whether it did).
+    fn is_edit(&self) -> bool {
         matches!(
             self,
             Action::Insert(_)
@@ -206,6 +265,14 @@ impl Action {
                 | Action::Format(_)
                 | Action::LinkSubmit
                 | Action::LinkRemove
+        )
+    }
+
+    /// Whether the action is the link prompt's own.
+    fn is_link_prompt(&self) -> bool {
+        matches!(
+            self,
+            Action::LinkInput(_) | Action::LinkSubmit | Action::LinkCancel | Action::LinkRemove
         )
     }
 }
@@ -278,7 +345,7 @@ impl Content {
 
     /// The notes as Markdown.
     pub fn text(&self) -> String {
-        write(&self.blocks)
+        write(&self.blocks, &code_lines(&self.blocks))
     }
 
     /// Whether the notes are blank: one line, with no text, list marker
@@ -305,11 +372,9 @@ impl Content {
         (a != self.cursor).then(|| (a.min(self.cursor), a.max(self.cursor)))
     }
 
-    /// The number shown for each numbered item (0 for other blocks):
-    /// counting from 1 through consecutive items at the same level, with
-    /// deeper lines in between.
+    /// The number shown for each numbered item (0 for other blocks).
     pub fn numbers(&self) -> Vec<u32> {
-        numbers(&self.blocks)
+        self.blocks.iter().map(|b| b.number.unwrap_or(0)).collect()
     }
 
     /// The address being typed for a link, while `⌘K`'s prompt is open,
@@ -326,7 +391,8 @@ impl Content {
     /// The selection as Markdown, for the clipboard.
     pub fn selected_text(&self) -> Option<String> {
         let (from, to) = self.selection()?;
-        Some(write(&self.slice(from, to)))
+        let code = code_lines(&self.blocks);
+        Some(write(&self.slice(from, to), &code[from.block..=to.block]))
     }
 
     /// The style at the cursor: of what is typed next.
@@ -357,12 +423,30 @@ impl Content {
         style
     }
 
-    pub fn perform(&mut self, action: Action) {
-        // The editor lays out again when this changes (only the lines
-        // that changed).
-        if action.is_edit() {
+    /// Does `action`; whether it changed the notes.
+    pub fn perform(&mut self, action: Action) -> bool {
+        // The prompt links a stretch of the notes as they were: doing
+        // anything else in the editor closes it.
+        if !action.is_link_prompt() {
+            self.link = None;
+        }
+        if !action.is_edit() {
+            self.apply(action);
+            return false;
+        }
+        let before = self.blocks.clone();
+        self.apply(action);
+        renumber(&mut self.blocks);
+        let changed = self.blocks != before;
+        if changed {
+            // The editor lays out again when this changes (only the lines
+            // that changed).
             self.version += 1;
         }
+        changed
+    }
+
+    fn apply(&mut self, action: Action) {
         match action {
             Action::MoveTo { at, select } => self.move_to(at, select),
             Action::Move { motion, select } => {
@@ -395,7 +479,15 @@ impl Content {
             Action::Insert(s) => self.insert(&s),
             Action::Paste(s) => {
                 self.delete_selection();
-                let blocks = parse(&s.replace("\r\n", "\n"));
+                // Every kind of line break, as other apps copy them.
+                let s = s
+                    .replace("\r\n", "\n")
+                    .replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], "\n");
+                let blocks = if code_lines(&self.blocks)[self.cursor.block] {
+                    s.split('\n').map(|line| read_line(line, true)).collect()
+                } else {
+                    parse(&s)
+                };
                 self.insert_blocks(blocks);
             }
             Action::Enter => self.enter(),
@@ -444,9 +536,13 @@ impl Content {
         let last = self.blocks.len() - 1;
         let chars = |b: usize| -> Vec<char> { self.blocks[b].cells.iter().map(|c| c.c).collect() };
         match motion {
-            Motion::Left if at.col > 0 => Pos::new(at.block, at.col - 1),
+            Motion::Left if at.col > 0 => {
+                Pos::new(at.block, self.blocks[at.block].stop_before(at.col))
+            }
             Motion::Left if at.block > 0 => Pos::new(at.block - 1, len(at.block - 1)),
-            Motion::Right if at.col < len(at.block) => Pos::new(at.block, at.col + 1),
+            Motion::Right if at.col < len(at.block) => {
+                Pos::new(at.block, self.blocks[at.block].stop_after(at.col))
+            }
             Motion::Right if at.block < last => Pos::new(at.block + 1, 0),
             Motion::Left | Motion::Right => at,
             Motion::WordLeft if at.col == 0 => self.moved(at, Motion::Left),
@@ -546,10 +642,11 @@ impl Content {
     fn list_shortcut(&mut self) -> bool {
         let Pos { block, col } = self.cursor;
         let b = &self.blocks[block];
-        if b.list != List::None {
+        if b.list != List::None || code_lines(&self.blocks)[block] {
             return false;
         }
         let typed: String = b.cells[..col].iter().map(|c| c.c).collect();
+        let mut number = None;
         let list = match typed.as_str() {
             "*" | "•" => List::Bullet,
             "-" | "+" => List::Dash,
@@ -558,12 +655,14 @@ impl Content {
                 && (t.ends_with('.') || t.ends_with(')'))
                 && t[..t.len() - 1].chars().all(|c| c.is_ascii_digit()) =>
             {
+                number = t[..t.len() - 1].parse().ok();
                 List::Number
             }
             _ => return false,
         };
         let b = &mut self.blocks[block];
         b.list = list;
+        b.number = number;
         b.cells.drain(..col);
         self.cursor.col = 0;
         true
@@ -579,6 +678,7 @@ impl Content {
             list: b.list,
             indent: b.indent,
             cells: rest,
+            ..Block::default()
         };
         self.blocks.insert(block + 1, next);
         self.cursor = Pos::new(block + 1, 0);
@@ -588,15 +688,15 @@ impl Content {
         if blocks.is_empty() {
             return;
         }
-        let first = blocks.remove(0);
+        let mut first = blocks.remove(0);
         let Pos { block, col } = self.cursor;
         let tail = self.blocks[block].cells.split_off(col);
         let here = &mut self.blocks[block];
         if here.cells.is_empty() && here.list == List::None {
-            here.list = first.list;
-            here.indent = first.indent;
+            *here = first;
+        } else {
+            here.cells.append(&mut first.cells);
         }
-        here.cells.extend(first.cells);
         let mut at = Pos::new(block, here.len());
         for (i, b) in blocks.into_iter().enumerate() {
             self.blocks.insert(block + 1 + i, b);
@@ -613,7 +713,7 @@ impl Content {
         if b.list != List::None && b.cells.is_empty() {
             // An empty item: out one level, or out of the list.
             if b.indent > 0 {
-                b.indent -= 1;
+                b.set_indent(b.indent - 1);
             } else {
                 b.list = List::None;
             }
@@ -629,8 +729,9 @@ impl Content {
         }
         let Pos { block, col } = self.cursor;
         if col > 0 {
-            self.blocks[block].cells.remove(col - 1);
-            self.cursor.col -= 1;
+            let to = self.blocks[block].stop_before(col);
+            self.blocks[block].cells.drain(to..col);
+            self.cursor.col = to;
             return;
         }
         let b = &mut self.blocks[block];
@@ -650,7 +751,8 @@ impl Content {
         }
         let Pos { block, col } = self.cursor;
         if col < self.blocks[block].len() {
-            self.blocks[block].cells.remove(col);
+            let to = self.blocks[block].stop_after(col);
+            self.blocks[block].cells.drain(col..to);
         } else if block + 1 < self.blocks.len() {
             self.remove(self.cursor, Pos::new(block + 1, 0));
         }
@@ -675,11 +777,11 @@ impl Content {
             Command::Indent | Command::Outdent => {
                 for b in self.selected_blocks() {
                     let b = &mut self.blocks[b];
-                    b.indent = if cmd == Command::Indent {
+                    b.set_indent(if cmd == Command::Indent {
                         (b.indent + 1).min(MAX_INDENT)
                     } else {
                         b.indent.saturating_sub(1)
-                    };
+                    });
                 }
             }
             Command::Link => self.open_link_prompt(),
@@ -775,7 +877,7 @@ impl Content {
             return;
         };
         self.focus = Some(Focus::Editor);
-        let url = prompt.url.trim();
+        let url = address(prompt.url.trim());
         let link: Option<Arc<str>> = (!url.is_empty()).then(|| Arc::from(url));
         let (from, to) = (self.clamp(prompt.from), self.clamp(prompt.to));
         self.anchor = None;
@@ -836,26 +938,61 @@ fn word_at(text: &str, col: usize) -> (usize, usize) {
     (a, b)
 }
 
-fn numbers(blocks: &[Block]) -> Vec<u32> {
-    // The count so far at each indentation.
-    let mut counts = [0u32; MAX_INDENT as usize + 1];
-    blocks
-        .iter()
-        .map(|b| {
-            let level = usize::from(b.indent.min(MAX_INDENT));
-            // Deeper levels start again under a shallower line.
-            for c in &mut counts[level + 1..] {
-                *c = 0;
+/// Gives every numbered item its number, counting through consecutive items
+/// at the same level (with deeper lines in between). An item counts on from
+/// the one above if it did, is new, or reads so (the next number, or
+/// Markdown's lazy `1.` for all); else it has its own.
+fn renumber(blocks: &mut [Block]) {
+    // The last number at each indentation.
+    let mut last = [None; MAX_INDENT as usize + 1];
+    for b in blocks {
+        let level = usize::from(b.indent.min(MAX_INDENT));
+        // Deeper levels start again under a shallower line.
+        last[level + 1..].fill(None);
+        if b.list != List::Number {
+            (b.number, b.counts_on) = (None, false);
+        } else if let Some(above) = last[level] {
+            let next = MAX_NUMBER.min(above + 1);
+            b.counts_on |= b.number.is_none_or(|n| n == next || n == 1);
+            if b.counts_on {
+                b.number = Some(next);
             }
-            if b.list == List::Number {
-                counts[level] += 1;
-                counts[level]
-            } else {
-                counts[level] = 0;
-                0
+        } else {
+            b.counts_on = false;
+            b.number.get_or_insert(1);
+        }
+        last[level] = b.number;
+    }
+}
+
+/// How many backquotes a line opening or closing code starts with, and
+/// whether it can close (nothing follows them).
+fn fence(b: &Block) -> Option<(usize, bool)> {
+    let plain = b.plain();
+    let line = plain.trim();
+    let rest = line.trim_start_matches('`');
+    let ticks = line.len() - rest.len();
+    (b.list == List::None && ticks >= 3 && !rest.contains('`')).then_some((ticks, rest.is_empty()))
+}
+
+/// Whether each line is code: inside a pair of ```` ``` ```` lines.
+fn code_lines(blocks: &[Block]) -> Vec<bool> {
+    let mut code = vec![false; blocks.len()];
+    let mut open: Option<(usize, usize)> = None;
+    for (i, b) in blocks.iter().enumerate() {
+        let Some((ticks, closes)) = fence(b) else {
+            continue;
+        };
+        match open {
+            Some((start, n)) if closes && ticks >= n => {
+                code[start + 1..i].fill(true);
+                open = None;
             }
-        })
-        .collect()
+            Some(_) => {}
+            None => open = Some((i, ticks)),
+        }
+    }
+    code
 }
 
 // ------------------------------------------------------------- reading
@@ -901,99 +1038,215 @@ fn item(line: &str) -> Option<Item> {
     None
 }
 
+/// One line of notes: `code` if its characters all stand for themselves.
+fn read_line(line: &str, code: bool) -> Block {
+    let source = Some(Arc::from(line));
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if code {
+        return Block {
+            cells: line.chars().map(plain).collect(),
+            source,
+            ..Block::default()
+        };
+    }
+    if let Some(it) = item(line) {
+        let columns: usize = line[..it.indent].chars().map(columns).sum();
+        let digits = line[it.indent..it.end].trim_end_matches([' ', '.', ')']);
+        return Block {
+            list: it.list,
+            indent: (columns / 2).min(usize::from(MAX_INDENT)) as u8,
+            cells: parse_inline(&line[it.end..]),
+            number: digits.parse().ok(),
+            counts_on: false,
+            source,
+        };
+    }
+    // Spaces that don't make a whole level are part of the text.
+    let columns: usize = line[..indent_len(line)].chars().map(columns).sum();
+    let indent = (columns / 2).min(usize::from(MAX_INDENT));
+    let (mut start, mut taken) = (0, 0);
+    while taken < indent * 2 {
+        taken += line[start..].chars().next().map_or(2, self::columns);
+        start += 1;
+    }
+    Block {
+        indent: indent as u8,
+        cells: parse_inline(&line[start..]),
+        source,
+        ..Block::default()
+    }
+}
+
+/// How many columns a space or tab of indentation takes.
+fn columns(c: char) -> usize {
+    if c == '\t' { 2 } else { 1 }
+}
+
 /// The notes in `markdown`, one block per line.
 fn parse(markdown: &str) -> Vec<Block> {
-    markdown
+    let mut blocks: Vec<Block> = markdown
         .split('\n')
-        .map(|line| {
-            let line = line.strip_suffix('\r').unwrap_or(line);
-            let (list, indent, start) = match item(line) {
-                Some(it) => (it.list, it.indent, it.end),
-                None => (List::None, indent_len(line), indent_len(line)),
-            };
-            let columns: usize = line[..indent]
-                .chars()
-                .map(|c| if c == '\t' { 2 } else { 1 })
-                .sum();
-            Block {
-                list,
-                indent: (columns / 2).min(usize::from(MAX_INDENT)) as u8,
-                cells: parse_inline(&line[start..]),
-            }
-        })
-        .collect()
+        .map(|line| read_line(line, false))
+        .collect();
+    let code = code_lines(&blocks);
+    for ((b, line), code) in blocks.iter_mut().zip(markdown.split('\n')).zip(code) {
+        if code {
+            *b = read_line(line, true);
+        }
+    }
+    renumber(&mut blocks);
+    blocks
 }
 
 /// A link in a line: Markdown's `[text](url)`, or a bare web address
 /// (`https://…`, `http://…`, `www.…`), whose text is its address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Link {
-    whole: std::ops::Range<usize>,
-    text: std::ops::Range<usize>,
-    url: std::ops::Range<usize>,
-    bare: bool,
+    /// Where the whole link ends, in bytes.
+    end: usize,
+    /// Where its text is; `None` for a bare address.
+    text: Option<std::ops::Range<usize>>,
+    url: String,
 }
 
-fn is_address(s: &str) -> bool {
-    ["https://", "http://", "www.", "mailto:"]
+/// What a bare web address starts with.
+const ADDRESS_STARTS: [&str; 3] = ["https://", "http://", "www."];
+
+/// How long the bare web address at the start of `chars` is; 0 if there is
+/// none. It ends before a space or `<`, and before trailing punctuation,
+/// which belongs to the sentence (or is a formatting marker): a `)` only if
+/// the address didn't open it.
+fn address_len(chars: &[char]) -> usize {
+    let Some(prefix) = address_start(chars) else {
+        return 0;
+    };
+    let mut end = chars
         .iter()
-        .any(|p| s.starts_with(p))
-        && !s.contains(char::is_whitespace)
+        .position(|&c| ends_address(c))
+        .unwrap_or(chars.len());
+    while end > 0 {
+        let count = |c: char| chars[..end].iter().filter(|&&x| x == c).count();
+        let trailing = match chars[end - 1] {
+            ')' => count(')') > count('('),
+            c => ".,;:!?\"'*_".contains(c),
+        };
+        if !trailing {
+            break;
+        }
+        end -= 1;
+    }
+    if end > prefix.len() { end } else { 0 }
+}
+
+/// Which of [`ADDRESS_STARTS`] `chars` start with.
+fn address_start(chars: &[char]) -> Option<&'static str> {
+    let starts = |p: &&str| p.chars().eq(chars.iter().take(p.len()).copied());
+    ADDRESS_STARTS.into_iter().find(starts)
+}
+
+fn ends_address(c: char) -> bool {
+    c.is_whitespace() || c == '<'
+}
+
+/// Whether a bare web address can start after `prev`.
+fn address_may_follow(prev: Option<char>) -> bool {
+    prev.is_none_or(|c| !c.is_alphanumeric())
+}
+
+/// The character escaped by the backslash that `s` starts with, if it does.
+fn escaped(s: &str) -> Option<char> {
+    let next = s.strip_prefix('\\')?.chars().next()?;
+    next.is_ascii_punctuation().then_some(next)
 }
 
 /// The link starting at byte `i` of `line`, if one does.
 fn link_at(line: &str, i: usize) -> Option<Link> {
-    if line[..i].ends_with('\\') {
-        return None;
-    }
     if let Some(link) = markdown_link(line, i) {
         return Some(link);
     }
     let rest = &line[i..];
-    let word_start = line[..i]
-        .chars()
-        .next_back()
-        .is_none_or(|c| !c.is_alphanumeric());
-    if !word_start
-        || !["https://", "http://", "www."]
-            .iter()
-            .any(|p| rest.starts_with(p))
+    if !ADDRESS_STARTS.iter().any(|p| rest.starts_with(p))
+        || !address_may_follow(line[..i].chars().next_back())
     {
         return None;
     }
-    let mut end = i + rest.find(char::is_whitespace).unwrap_or(rest.len());
-    // Trailing punctuation belongs to the sentence (or is a formatting
-    // marker).
-    while end > i && line[..end].ends_with(['.', ',', ';', ':', '!', '?', ')', '"', '\'', '*', '_'])
-    {
-        end -= 1;
+    // Its characters, and where each ends. Markdown has no escapes in an
+    // address, but earlier versions wrote them when it was typed.
+    let (mut chars, mut ends) = (Vec::new(), Vec::new());
+    let mut at = i;
+    while let Some(c) = line[at..].chars().next().filter(|&c| !ends_address(c)) {
+        let c = match escaped(&line[at..]) {
+            Some(next) => {
+                at += 1;
+                next
+            }
+            None => c,
+        };
+        at += c.len_utf8();
+        chars.push(c);
+        ends.push(at);
     }
-    (end > i).then_some(Link {
-        whole: i..end,
-        text: i..end,
-        url: i..end,
-        bare: true,
+    let len = address_len(&chars);
+    (len > 0).then(|| Link {
+        end: ends[len - 1],
+        text: None,
+        url: chars[..len].iter().collect(),
     })
 }
 
-/// A `[text](url)` link starting at byte `i` (the URL without spaces).
+/// A `[text](url)` link starting at byte `i`: no `[` or `]` in the text
+/// unless escaped, no spaces in the URL, and its parentheses in pairs.
 fn markdown_link(line: &str, i: usize) -> Option<Link> {
-    let rest = line[i..].strip_prefix('[')?;
-    let close = i + 1 + rest.find(']')?;
-    if line[i + 1..close].contains('[') || !line[close + 1..].starts_with('(') {
-        return None;
+    let start = i + line[i..].strip_prefix('[').map(|_| 1)?;
+    let mut close = start;
+    loop {
+        let rest = &line[close..];
+        close += match rest.chars().next()? {
+            ']' => break,
+            '[' => return None,
+            c => escaped(rest).map_or(c.len_utf8(), |next| 1 + next.len_utf8()),
+        };
     }
-    let url_start = close + 2;
-    let url_end = url_start + line[url_start..].find(|c: char| c == ')' || c.is_whitespace())?;
-    if url_end == url_start || !line[url_end..].starts_with(')') {
+    let url_start = close + 1 + line[close + 1..].strip_prefix('(').map(|_| 1)?;
+    let mut depth = 0;
+    let len = line[url_start..].find(|c: char| {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return true,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        c.is_whitespace()
+    })?;
+    let url_end = url_start + len;
+    if len == 0 || !line[url_end..].starts_with(')') {
         return None;
     }
     Some(Link {
-        whole: i..url_end + 1,
-        text: i + 1..close,
-        url: url_start..url_end,
-        bare: false,
+        end: url_end + 1,
+        text: Some(start..close),
+        url: line[url_start..url_end].to_string(),
     })
+}
+
+/// A typed address as [`markdown_link`] can read it back: its spaces, and
+/// its parentheses unless in pairs, as `%` codes.
+fn address(typed: &str) -> String {
+    let mut depth = 0;
+    let paired = typed.chars().all(|c| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        depth >= 0
+    }) && depth == 0;
+    let mut out = String::new();
+    for c in typed.chars() {
+        match c {
+            '(' if !paired => out.push_str("%28"),
+            ')' if !paired => out.push_str("%29"),
+            c if c.is_whitespace() => out.push_str("%20"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Where a link's address takes you: a scheme is added to `www.…` and
@@ -1005,6 +1258,11 @@ pub fn href(url: &str) -> String {
         format!("https://{url}")
     }
 }
+
+/// The formatting tags read, each opening one before its closing one.
+/// Bold and italic are written as tags only where `*` can't say it
+/// ([`write_inline`]).
+const TAGS: [&str; 6] = ["<u>", "</u>", "<b>", "</b>", "<i>", "</i>"];
 
 /// A piece of a line while reading it.
 #[derive(Debug, Clone)]
@@ -1019,8 +1277,8 @@ enum Piece {
         close: bool,
         style: Style,
     },
-    /// `<u>` (`true`) or `</u>`, not yet paired.
-    Under(bool, Style),
+    /// One of [`TAGS`], not yet paired.
+    Tag(usize, Style),
     /// A marker used up.
     Gone,
 }
@@ -1029,7 +1287,7 @@ impl Piece {
     fn style(&mut self) -> Option<&mut Style> {
         match self {
             Piece::Char(cell) => Some(&mut cell.style),
-            Piece::Delim { style, .. } | Piece::Under(_, style) => Some(style),
+            Piece::Delim { style, .. } | Piece::Tag(_, style) => Some(style),
             Piece::Gone => None,
         }
     }
@@ -1056,33 +1314,27 @@ fn parse_inline(s: &str) -> Vec<Cell> {
     while i < s.len() {
         let rest = &s[i..];
         let c = rest.chars().next().unwrap_or(' ');
-        if c == '\\'
-            && let Some(next) = rest[1..].chars().next().filter(char::is_ascii_punctuation)
-        {
+        if let Some(next) = escaped(rest) {
             pieces.push(Piece::Char(plain(next)));
             i += 1 + next.len_utf8();
             continue;
         }
         if let Some(link) = link_at(s, i) {
-            let url: Arc<str> = Arc::from(&s[link.url.clone()]);
-            let cells = if link.bare {
-                s[link.text.clone()].chars().map(plain).collect()
-            } else if link.text.is_empty() {
-                s[link.url.clone()].chars().map(plain).collect()
-            } else {
-                parse_inline(&s[link.text.clone()])
+            let url: Arc<str> = Arc::from(link.url);
+            let cells = match link.text {
+                Some(text) if !text.is_empty() => parse_inline(&s[text]),
+                _ => url.chars().map(plain).collect(),
             };
             pieces.extend(cells.into_iter().map(|mut cell| {
                 cell.style.link = Some(url.clone());
                 Piece::Char(cell)
             }));
-            i = link.whole.end;
+            i = link.end;
             continue;
         }
-        if rest.starts_with("<u>") || rest.starts_with("</u>") {
-            let open = rest.starts_with("<u>");
-            pieces.push(Piece::Under(open, Style::default()));
-            i += if open { 3 } else { 4 };
+        if let Some(tag) = TAGS.iter().position(|t| rest.starts_with(t)) {
+            pieces.push(Piece::Tag(tag, Style::default()));
+            i += TAGS[tag].len();
             continue;
         }
         if c == '*' || c == '_' {
@@ -1110,23 +1362,25 @@ fn parse_inline(s: &str) -> Vec<Cell> {
         i += c.len_utf8();
     }
 
-    // Underline: each `<u>` with the next `</u>`.
-    let mut open_u = None;
+    // Tags: each opening one with the next that closes it.
+    let mut open_tags = [None; TAGS.len() / 2];
     for k in 0..pieces.len() {
-        match pieces[k] {
-            Piece::Under(true, _) if open_u.is_none() => open_u = Some(k),
-            Piece::Under(false, _) => {
-                if let Some(o) = open_u.take() {
-                    for p in &mut pieces[o + 1..k] {
-                        if let Some(s) = p.style() {
-                            s.underline = true;
-                        }
-                    }
-                    pieces[o] = Piece::Gone;
-                    pieces[k] = Piece::Gone;
+        let Piece::Tag(tag, _) = pieces[k] else {
+            continue;
+        };
+        let open = &mut open_tags[tag / 2];
+        if tag % 2 == 0 {
+            open.get_or_insert(k);
+        } else if let Some(o) = open.take() {
+            for s in pieces[o + 1..k].iter_mut().filter_map(Piece::style) {
+                match tag / 2 {
+                    0 => s.underline = true,
+                    1 => s.bold = true,
+                    _ => s.italic = true,
                 }
             }
-            _ => {}
+            pieces[o] = Piece::Gone;
+            pieces[k] = Piece::Gone;
         }
     }
 
@@ -1212,9 +1466,8 @@ fn parse_inline(s: &str) -> Vec<Cell> {
                     style: style.clone(),
                 }));
             }
-            Piece::Under(open, style) => {
-                let tag = if open { "<u>" } else { "</u>" };
-                out.extend(tag.chars().map(|c| Cell {
+            Piece::Tag(tag, style) => {
+                out.extend(TAGS[tag].chars().map(|c| Cell {
                     c,
                     style: style.clone(),
                 }));
@@ -1226,121 +1479,198 @@ fn parse_inline(s: &str) -> Vec<Cell> {
 
 // ------------------------------------------------------------- writing
 
-/// The notes as Markdown: a line per block.
-fn write(blocks: &[Block]) -> String {
-    let numbers = numbers(blocks);
+/// The notes as Markdown: a line per block, `code` saying which are code.
+/// A line that still reads as its block is written as it was; so is one that
+/// did before it became code, as it may not stay so (a fence being typed).
+fn write(blocks: &[Block], code: &[bool]) -> String {
     blocks
         .iter()
-        .zip(numbers)
-        .map(|(b, n)| {
-            let mut line = "  ".repeat(usize::from(b.indent));
-            match b.list {
-                List::None => {}
-                List::Bullet => line.push_str("• "),
-                List::Dash => line.push_str("- "),
-                List::Number => line.push_str(&format!("{n}. ")),
+        .zip(code)
+        .map(|(b, &code)| match &b.source {
+            Some(source) if reads_as(source, b, code) || code && reads_as(source, b, false) => {
+                source.to_string()
             }
-            let text = write_inline(&b.cells);
-            // A paragraph that would read as a list item keeps its text.
-            match item(&text).map(|it| it.list) {
-                Some(List::Number) if b.list == List::None => {
-                    let dot = text.find(['.', ')']).unwrap_or(0);
-                    line.push_str(&text[..dot]);
-                    line.push('\\');
-                    line.push_str(&text[dot..]);
-                }
-                Some(List::Dash) if b.list == List::None => {
-                    line.push('\\');
-                    line.push_str(&text);
-                }
-                _ => line.push_str(&text),
-            }
-            line
+            _ => write_line(b, code),
         })
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Characters as Markdown text, escaped where they would read as
-/// formatting.
-fn escape(chars: &[char], out: &mut String) {
-    for (i, &c) in chars.iter().enumerate() {
-        let prev = i.checked_sub(1).map(|p| chars[p]);
-        let next = chars.get(i + 1).copied();
-        let rest: String = chars[i..chars.len().min(i + 4)].iter().collect();
-        let special = match c {
-            '\\' | '*' | '[' | ']' => true,
-            '_' => {
-                !(prev.is_some_and(char::is_alphanumeric)
-                    && next.is_some_and(char::is_alphanumeric))
+fn reads_as(line: &str, b: &Block, code: bool) -> bool {
+    let read = read_line(line, code);
+    (read.list, read.indent, &read.cells) == (b.list, b.indent, &b.cells)
+        // Counting on, a lazy `1.` stays one.
+        && (read.number == b.number || (b.counts_on && read.number == Some(1)))
+}
+
+fn write_line(b: &Block, code: bool) -> String {
+    let mut line = "  ".repeat(usize::from(b.indent));
+    match b.list {
+        List::None => {}
+        List::Bullet => line.push_str("• "),
+        List::Dash => line.push_str("- "),
+        List::Number => line.push_str(&format!("{}. ", b.number.unwrap_or(1))),
+    }
+    if code && b.cells.iter().all(|c| c.style == Style::default()) {
+        line.extend(b.cells.iter().map(|c| c.c));
+        return line;
+    }
+    let text = write_inline(&b.cells);
+    // A paragraph that would read as a list item keeps its text.
+    match item(&text) {
+        Some(it) if b.list == List::None => {
+            let (at, mark) = match it.list {
+                List::Number => (text.find(['.', ')']).unwrap_or(0), "\\"),
+                // A bullet can't be escaped: an empty tag goes before it.
+                List::Bullet => (it.indent, "<u></u>"),
+                _ => (it.indent, "\\"),
+            };
+            line.push_str(&text[..at]);
+            line.push_str(mark);
+            line.push_str(&text[at..]);
+        }
+        _ => line.push_str(&text),
+    }
+    line
+}
+
+/// Writes cells `from..to` of a line, a stretch of one style: escaped where
+/// they would read as formatting, but a web address as it is.
+fn write_text(line: &[Cell], from: usize, to: usize, out: &mut String) {
+    let linked = line[from].style.link.is_some();
+    let mut i = from;
+    // A character to escape so that an address isn't read as one.
+    let mut defused = None;
+    while i < to {
+        if address_may_follow(out.chars().next_back()) {
+            match address_at(line, i, to) {
+                Some(0) => {}
+                Some(len) => {
+                    out.extend(line[i..i + len].iter().map(|c| c.c));
+                    i += len;
+                    continue;
+                }
+                None => defused = (i..to).find(|&k| [':', '.'].contains(&line[k].c)),
             }
-            '<' => rest.starts_with("<u>") || rest.starts_with("</u>"),
-            _ => false,
+        }
+        let c = line[i].c;
+        let side = |k: Option<usize>| {
+            k.filter(|k| (from..to).contains(k))
+                .is_some_and(|k| line[k].c.is_alphanumeric())
+        };
+        let special = match c {
+            '\\' | '*' => true,
+            '[' => linked || opens_link(&line[i..]),
+            ']' => linked,
+            '_' => !(side(i.checked_sub(1)) && side(Some(i + 1))),
+            '<' => TAGS
+                .iter()
+                .any(|t| t.chars().eq(line[i..].iter().take(t.len()).map(|c| c.c))),
+            _ => defused == Some(i),
         };
         if special {
             out.push('\\');
         }
         out.push(c);
+        i += 1;
     }
+}
+
+/// Whether the `[` that `cells` start with could read as a link's.
+fn opens_link(cells: &[Cell]) -> bool {
+    cells.windows(2).any(|w| (w[0].c, w[1].c) == (']', '('))
+}
+
+/// What reads as a bare web address from cell `i`, in a stretch of one style
+/// ending at `to`: its length if it can be written as it is, `None` if it
+/// has to be escaped, for it wouldn't read back as the same characters. Not
+/// if anything but the end or a space follows directly (a marker there
+/// would read as part of it).
+fn address_at(line: &[Cell], i: usize, to: usize) -> Option<usize> {
+    let chars = |n: usize| -> Vec<char> { line[i..to].iter().take(n).map(|c| c.c).collect() };
+    if address_start(&chars("https://".len())).is_none() {
+        return Some(0);
+    }
+    let chars = chars(to - i);
+    let stretch = chars.iter().take_while(|&&c| !ends_address(c));
+    let link = &line[i].style.link;
+    let ends = match line.get(i + stretch.clone().count()) {
+        None => true,
+        Some(after) if after.style.link == *link => ends_address(after.c),
+        Some(_) => link.is_some(),
+    };
+    // Inside a link its text's brackets have to be escaped.
+    let clash = |c: &char| *c == '\\' || link.is_some() && "[]".contains(*c);
+    (ends && !stretch.clone().any(clash)).then(|| address_len(&chars))
 }
 
 /// Closes open markers (innermost first) until `keep` are left.
-fn close_to(out: &mut String, open: &mut Vec<char>, keep: usize) {
+fn close_to(out: &mut String, open: &mut Vec<Mark>, keep: usize) {
     while open.len() > keep {
-        match open.pop() {
-            Some('u') => out.push_str("</u>"),
-            Some('b') => out.push_str("**"),
-            Some(_) => out.push('*'),
-            None => {}
-        }
+        out.push_str(open.pop().map_or("", |(_, close)| close));
     }
 }
 
-/// A line's characters as Markdown, the markers opened and closed where
-/// the style changes.
-fn write_inline(cells: &[Cell]) -> String {
-    // Stretches of one style; spaces lose bold and italic, whose markers
-    // may not start or end on a space.
-    let mut runs: Vec<(Vec<char>, Style)> = Vec::new();
-    for cell in cells {
-        let mut style = cell.style.clone();
-        if cell.c.is_whitespace() {
-            style.bold = false;
-            style.italic = false;
-        }
-        match runs.last_mut() {
-            Some((chars, s)) if *s == style => chars.push(cell.c),
-            _ => runs.push((vec![cell.c], style)),
-        }
-    }
+/// What opens and closes a style.
+type Mark = (&'static str, &'static str);
 
+/// A line's characters as Markdown, the markers opened and closed where
+/// the style changes. Where `*` markers touching each other would read
+/// differently (`**a*b****c*`), bold and italic are tags instead.
+fn write_inline(cells: &[Cell]) -> String {
+    // Spaces lose bold and italic, whose markers may not start or end on a
+    // space.
+    let mut cells = cells.to_vec();
+    for cell in cells.iter_mut().filter(|c| c.c.is_whitespace()) {
+        cell.style.bold = false;
+        cell.style.italic = false;
+    }
+    let out = write_marked(&cells, ("**", "**"), ("*", "*"));
+    if parse_inline(&out)
+        .iter()
+        .map(looks)
+        .eq(cells.iter().map(looks))
+    {
+        out
+    } else {
+        write_marked(&cells, ("<b>", "</b>"), ("<i>", "</i>"))
+    }
+}
+
+/// A character and the style it shows: bold and italic don't on a space.
+fn looks(cell: &Cell) -> (char, (bool, bool, bool)) {
+    let (u, b, i) = cell.style.marks();
+    let space = cell.c.is_whitespace();
+    (cell.c, (u, b && !space, i && !space))
+}
+
+fn write_marked(cells: &[Cell], bold: Mark, italic: Mark) -> String {
+    let end_of = |k: usize, same: &dyn Fn(&Style) -> bool| {
+        let rest = cells[k..].iter().position(|c| !same(&c.style));
+        rest.map_or(cells.len(), |n| k + n)
+    };
     let mut out = String::new();
-    // The open markers, outermost first: 'u', 'b', 'i'.
-    let mut open: Vec<char> = Vec::new();
+    // The open markers, outermost first: underline, bold, italic.
+    let mut open: Vec<Mark> = Vec::new();
     let mut k = 0;
-    while k < runs.len() {
-        let link = runs[k].1.link.clone();
-        // The runs of one link, or of no link.
-        let mut end = k;
-        while end < runs.len() && runs[end].1.link == link {
-            end += 1;
-        }
+    while k < cells.len() {
+        let link = cells[k].style.link.clone();
+        // The characters of one link, or of no link.
+        let end = end_of(k, &|s| s.link == link);
         if let Some(url) = &link {
             close_to(&mut out, &mut open, 0);
-            let text: String = runs[k..end].iter().flat_map(|(c, _)| c.iter()).collect();
-            let unstyled = runs[k..end]
-                .iter()
-                .all(|(_, s)| s.marks() == (false, false, false));
-            if unstyled && text == **url && is_address(url) {
+            if is_bare(cells, k, end, url) && address_may_follow(out.chars().next_back()) {
                 out.push_str(url);
                 k = end;
                 continue;
             }
             out.push('[');
         }
-        for (chars, style) in &runs[k..end] {
+        while k < end {
+            let style = &cells[k].style;
+            let to = end_of(k, &|s| s == style);
             let (u, b, i) = style.marks();
-            let want: Vec<char> = [(u, 'u'), (b, 'b'), (i, 'i')]
+            let want: Vec<Mark> = [(u, ("<u>", "</u>")), (b, bold), (i, italic)]
                 .into_iter()
                 .filter_map(|(on, m)| on.then_some(m))
                 .collect();
@@ -1348,14 +1678,11 @@ fn write_inline(cells: &[Cell]) -> String {
             let keep = open.iter().zip(&want).take_while(|(a, b)| a == b).count();
             close_to(&mut out, &mut open, keep);
             for &m in &want[keep..] {
-                out.push_str(match m {
-                    'u' => "<u>",
-                    'b' => "**",
-                    _ => "*",
-                });
+                out.push_str(m.0);
                 open.push(m);
             }
-            escape(chars, &mut out);
+            write_text(cells, k, to, &mut out);
+            k = to;
         }
         if let Some(url) = &link {
             close_to(&mut out, &mut open, 0);
@@ -1363,10 +1690,33 @@ fn write_inline(cells: &[Cell]) -> String {
             out.push_str(url);
             out.push(')');
         }
-        k = end;
     }
     close_to(&mut out, &mut open, 0);
     out
+}
+
+/// Whether the link in cells `from..to` can be written as just its address:
+/// that is its text, and what follows doesn't read as more of it.
+fn is_bare(cells: &[Cell], from: usize, to: usize, url: &str) -> bool {
+    let plain = |c: &Cell| c.style.marks() == (false, false, false);
+    if !url.chars().eq(cells[from..to].iter().map(|c| c.c))
+        || url.contains('\\')
+        || !cells[from..to].iter().all(plain)
+    {
+        return false;
+    }
+    let rest = &cells[to..];
+    let stretch = rest
+        .iter()
+        .position(|c| ends_address(c.c))
+        .unwrap_or(rest.len());
+    // Through the space (or `<`) that ends it: markers and links before it
+    // would be taken in.
+    let text = |c: &Cell| plain(c) && c.style.link.is_none();
+    let chars: Vec<char> = cells[from..to + stretch].iter().map(|c| c.c).collect();
+    rest[..stretch].iter().all(text)
+        && rest.get(stretch).is_none_or(|c| c.style.link.is_none())
+        && address_len(&chars) == to - from
 }
 
 // ------------------------------------------------------------ link prompt
@@ -1591,9 +1941,6 @@ mod tests {
         ] {
             round_trip(md);
         }
-        // Lists are renumbered; bullets and spaces are tidied.
-        assert_eq!(Content::with_text("3. a\n7) b").text(), "1. a\n2. b");
-        assert_eq!(Content::with_text("* a\n\t- b").text(), "- a\n  - b");
         // Formatting across a space closes and opens around it.
         let mut c = Content::with_text("ab cd");
         c.perform(Action::SelectAll);
@@ -1771,5 +2118,443 @@ mod tests {
     fn numbering() {
         let c = Content::with_text("1. a\n  1. b\n  2. c\n1. d\nx\n1. e");
         assert_eq!(c.numbers(), vec![1, 1, 2, 2, 0, 1]);
+    }
+
+    fn go(c: &mut Content, block: usize, col: usize) {
+        let at = Pos::new(block, col);
+        c.perform(Action::MoveTo { at, select: false });
+    }
+
+    /// Editing a line leaves the others as they were, odd spacing, lazy
+    /// numbers and old Markdown included.
+    #[test]
+    fn an_edit_changes_only_its_line() {
+        let md = "14. November: review\n   * odd\n\n1. a\n1. b\n- [ ] call\nend";
+        let mut c = Content::with_text(md);
+        go(&mut c, 6, 3);
+        typed(&mut c, "!");
+        assert_eq!(c.text(), format!("{md}!"));
+        go(&mut c, 0, 0);
+        typed(&mut c, "late ");
+        assert_eq!(
+            c.text(),
+            format!("{md}!").replace("14. November", "14. late November")
+        );
+        // A line changed and changed back is as it was, too.
+        go(&mut c, 1, 0);
+        typed(&mut c, "x");
+        c.perform(Action::Backspace);
+        assert!(c.text().contains("\n   * odd\n"));
+    }
+
+    #[test]
+    fn numbers_count_on_or_stay_their_own() {
+        let mut c = Content::default();
+        typed(&mut c, "14. November");
+        c.perform(Action::Enter);
+        typed(&mut c, "15");
+        assert_eq!(c.text(), "14. November\n15. 15");
+        // A new item moves those that count on, not one with its own number.
+        let mut c = Content::with_text("1. a\n2. b\n9. c\n\n3. d");
+        assert_eq!(c.numbers(), vec![1, 2, 9, 0, 3]);
+        go(&mut c, 0, 1);
+        c.perform(Action::Enter);
+        typed(&mut c, "new");
+        assert_eq!(c.text(), "1. a\n2. new\n3. b\n9. c\n\n3. d");
+        // An item left without the one above keeps its number.
+        go(&mut c, 0, 0);
+        c.perform(Action::Backspace);
+        assert_eq!(c.text(), "a\n2. new\n3. b\n9. c\n\n3. d");
+        // Indented, it starts a list of its own.
+        go(&mut c, 2, 0);
+        c.perform(Action::Format(Command::Indent));
+        assert_eq!(c.text(), "a\n2. new\n  1. b\n9. c\n\n3. d");
+    }
+
+    /// Doing anything in the editor closes the link prompt: it is about
+    /// text that may no longer be there.
+    #[test]
+    fn editing_closes_the_link_prompt() {
+        let mut c = Content::with_text("hello world\nsecond line");
+        go(&mut c, 0, 6);
+        c.perform(Action::MoveTo {
+            at: Pos::new(1, 1),
+            select: true,
+        });
+        c.perform(Action::Format(Command::Link));
+        c.perform(Action::LinkInput("https://x.y".into()));
+        c.perform(Action::SelectAll);
+        assert_eq!(c.link_prompt(), None);
+        typed(&mut c, "short");
+        assert!(!c.perform(Action::LinkSubmit));
+        assert_eq!(c.text(), "short");
+    }
+
+    /// Opening the link prompt, or a key with nothing to do, is no change.
+    #[test]
+    fn only_changes_count_as_edits() {
+        let mut c = Content::with_text("a\n14. b");
+        for action in [
+            Action::Format(Command::Link),
+            Action::LinkInput("x".into()),
+            Action::LinkCancel,
+            Action::Backspace,
+            Action::Format(Command::Outdent),
+            Action::SelectAll,
+        ] {
+            assert!(!c.perform(action));
+        }
+        assert_eq!(c.version(), 0);
+        assert!(c.perform(Action::Backspace));
+        assert_eq!(c.version(), 1);
+    }
+
+    #[test]
+    fn addresses_and_links_survive() {
+        for url in [
+            "https://en.wikipedia.org/wiki/Rust_(film)",
+            "https://x.y/_next/a*b__c?d=[e]",
+        ] {
+            // Typed, it is a link when read again; removing one and pasting
+            // write it as it is, too.
+            let md = format!("see {url}, ok");
+            let mut c = Content::default();
+            typed(&mut c, &md);
+            assert_eq!(c.text(), md);
+            let mut c = Content::with_text(&md);
+            assert_eq!(c.blocks[0].cells[4].style.link.as_deref(), Some(url));
+            assert_eq!(c.blocks[0].plain(), md);
+            go(&mut c, 0, 6);
+            c.perform(Action::Format(Command::Link));
+            c.perform(Action::LinkRemove);
+            assert_eq!(c.text(), md);
+        }
+        // As versions before wrote a typed address.
+        assert_eq!(
+            styled("https://x.y/a\\_\\(b)"),
+            vec![("https://x.y/a_(b)".into(), "link")]
+        );
+        for (text, url, stored) in [
+            ("docs", "https://x.y/a_(b)", "[docs](https://x.y/a_(b))"),
+            ("docs", "https://x.y/a b)", "[docs](https://x.y/a%20b%29)"),
+            ("a[1]", "https://x.y", "[a\\[1\\]](https://x.y)"),
+        ] {
+            let mut c = Content::with_text(text);
+            c.perform(Action::SelectAll);
+            c.perform(Action::Format(Command::Link));
+            c.perform(Action::LinkInput(url.into()));
+            c.perform(Action::LinkSubmit);
+            assert_eq!(c.text(), stored);
+            assert_eq!(styled(stored), vec![(text.into(), "link")]);
+        }
+    }
+
+    /// `*` markers touching each other would be ambiguous.
+    #[test]
+    fn overlapping_styles_in_a_word_are_written_as_tags() {
+        let mut c = Content::with_text("**ab**c");
+        go(&mut c, 0, 1);
+        c.perform(Action::MoveTo {
+            at: Pos::new(0, 3),
+            select: true,
+        });
+        c.perform(Action::Format(Command::Italic));
+        assert_eq!(c.text(), "<b>a<i>b</i></b><i>c</i>");
+        assert_eq!(
+            styled(&c.text()),
+            vec![
+                ("a".into(), "bold"),
+                ("b".into(), "bold italic"),
+                ("c".into(), "italic")
+            ]
+        );
+    }
+
+    #[test]
+    fn checkboxes_and_code_are_not_escaped() {
+        let mut c = Content::default();
+        typed(&mut c, "- [ ] call\n[x] y");
+        assert_eq!(c.text(), "- [ ] call\n- [x] y");
+        // Between fences characters stand for themselves, typed or pasted.
+        let mut c = Content::with_text("```\nx = a[1] * 2\n```");
+        go(&mut c, 1, 12);
+        typed(&mut c, " * _b");
+        c.perform(Action::Enter);
+        c.perform(Action::Paste("   *p* = 1\n- q".into()));
+        let md = "```\nx = a[1] * 2 * _b\n   *p* = 1\n- q\n```";
+        assert_eq!(c.text(), md);
+        c.perform(Action::SelectBlock(Pos::new(1, 0)));
+        assert_eq!(c.selected_text().as_deref(), Some("x = a[1] * 2 * _b"));
+        // Text that a new fence turns into code for now keeps its styles.
+        let mut c = Content::with_text("\n**b** \\* c\n```\ncode\n```");
+        typed(&mut c, "```");
+        assert_eq!(c.text(), "```\n**b** \\* c\n```\ncode\n```");
+    }
+
+    /// An emoji of several characters, or a letter and its accent, is one.
+    #[test]
+    fn the_cursor_moves_and_deletes_by_whole_characters() {
+        for one in ["👩‍👩‍👧", "👍🏽", "🇫🇷", "e\u{301}"] {
+            let len = one.chars().count();
+            let mut c = Content::with_text(&format!("a{one}b"));
+            go(&mut c, 0, 1);
+            let motion = |motion| Action::Move {
+                motion,
+                select: false,
+            };
+            c.perform(motion(Motion::Right));
+            assert_eq!(c.cursor(), Pos::new(0, 1 + len));
+            c.perform(motion(Motion::Left));
+            assert_eq!(c.cursor(), Pos::new(0, 1));
+            let mut d = c.clone();
+            d.perform(Action::Delete);
+            assert_eq!(d.text(), "ab");
+            go(&mut c, 0, 1 + len);
+            c.perform(Action::Backspace);
+            assert_eq!(c.text(), "ab");
+        }
+    }
+
+    #[test]
+    fn every_line_break_pasted_starts_a_line() {
+        let mut c = Content::default();
+        c.perform(Action::Paste("a\r\nb\rc\u{2028}d\u{2029}e\u{85}f".into()));
+        assert_eq!(c.text(), "a\nb\nc\nd\ne\nf");
+    }
+
+    /// Whatever is stored comes back as it was when nothing is changed.
+    #[test]
+    fn unchanged_notes_are_written_as_they_were() {
+        for md in [
+            "14. November is the deadline\n15. November: ship",
+            "Agenda\n2026. was fine\n007. too\n0. zero",
+            "1. a\n\n2. b\n\n3. c",
+            "1. lazy\n1. lazy\n1. lazy\n5) five\n6) six",
+            "* a\n+ b\n\t- c\n   - d\n                - deep",
+            " one\n   three\n\tif tab:\n              deep\n   ",
+            "- [ ] todo\n- [x] done\n- \\[ \\] escaped before",
+            "```rust\nif a[1] * 2 { *p = \"\\_\"; }\n   - x\n\n14. y\n```\nafter *it*",
+            "```\nnever closed * a\n- item",
+            "````\n```\n*a*\n```\n````",
+            "# H\n> *q*\n| a | b |\n|---|---|\n---\n***\n* * *",
+            "2 * 3 * 4 **open \\*x\\* __init__ C:\\new\\_x a\\",
+            "https://x.y** *https://x.y [t](my file) [a[1]](https://x.y) ![i](u)",
+            "[docs](https://x.y/Rust_(film)) https://x.y/a_(b) www. https://",
+            "crlf\r\n1. a\r\n\r\nlone\rcr \u{2028} \u{2029} \u{85}",
+            "é e\u{301} 👩‍👩‍👧 日本語 שלום\u{a0}x",
+            "</u>a<u>b</u> <b>c</b><i>d <u></u>",
+            "x  \ny \n",
+        ] {
+            round_trip(md);
+        }
+        let mut rng = Rng(1);
+        for _ in 0..1_500 {
+            let md: String = (0..rng.below(24)).map(|_| rng.pick(PIECES)).collect();
+            round_trip(&md);
+        }
+    }
+
+    /// Bits of Markdown, for random notes.
+    const PIECES: &[&str] = &[
+        "a",
+        "B",
+        "é",
+        "👩‍👩‍👧",
+        " ",
+        "  ",
+        "\t",
+        "\n",
+        "\n",
+        "\r\n",
+        "*",
+        "**",
+        "_",
+        "\\",
+        "`",
+        "```\n",
+        "[",
+        "]",
+        "(",
+        ")",
+        "](",
+        "<u>",
+        "</u>",
+        "<b>",
+        "</i>",
+        "- ",
+        "• ",
+        "* ",
+        "1. ",
+        "2) ",
+        "14. ",
+        "[x](u)",
+        "https://x.y",
+        "www.",
+        ".",
+        "0",
+    ];
+
+    /// A repeatable random number generator (xorshift).
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            ((self.0 >> 16) % n as u64) as usize
+        }
+
+        fn pick<T: Copy>(&mut self, from: &[T]) -> T {
+            from[self.below(from.len())]
+        }
+
+        /// Styled characters: runs of `pieces`.
+        fn cells(&mut self, pieces: &[&str]) -> Vec<Cell> {
+            let mut out = Vec::new();
+            for _ in 0..1 + self.below(6) {
+                let style = Style {
+                    bold: self.below(2) == 0,
+                    italic: self.below(2) == 0,
+                    underline: self.below(4) == 0,
+                    link: (self.below(4) == 0).then(|| {
+                        self.pick(&["https://x.y", "www.q.r/_a_(b)", "mailto:a@b"])
+                            .into()
+                    }),
+                };
+                out.extend(self.pick(pieces).chars().map(|c| Cell {
+                    c,
+                    style: style.clone(),
+                }));
+            }
+            out
+        }
+    }
+
+    /// Random styled notes read back as they looked, whatever is in them.
+    #[test]
+    fn what_is_written_reads_back_the_same() {
+        let words = ["a", "b", "ab", " ", "a b"];
+        let marks = [
+            "a", "é", " ", "*", "_", "\\", "[", "]", "(", ")", "](", "<", "u>", "<b>", "</i>", "1",
+            ". ", "- ", "• ", "```", ".", ":",
+        ];
+        let addresses = [
+            "https://x.y",
+            "www.q.r/_a_(b)",
+            "http",
+            "s://x",
+            "www.",
+            "a",
+            " ",
+            "_",
+            "*",
+            ")",
+            "(",
+            "[i]",
+            "\\",
+            "<",
+            ".",
+            "mailto:a@b",
+        ];
+        let mut rng = Rng(2);
+        for n in 0..5_000 {
+            let pieces: &[&str] = [&words[..], &marks, &addresses][n % 3];
+            let mut blocks: Vec<Block> = (0..1 + rng.below(3))
+                .map(|_| Block {
+                    list: rng.pick(&[
+                        List::None,
+                        List::None,
+                        List::Bullet,
+                        List::Dash,
+                        List::Number,
+                    ]),
+                    indent: rng.below(3) as u8,
+                    cells: rng.cells(pieces),
+                    number: rng.pick(&[None, None, Some(1), Some(14)]),
+                    ..Block::default()
+                })
+                .collect();
+            // A paragraph starting with spaces reads as indented.
+            for b in blocks.iter_mut().filter(|b| b.list == List::None) {
+                let spaces = b.cells.iter().take_while(|c| c.c == ' ').count();
+                b.cells.drain(..spaces);
+            }
+            renumber(&mut blocks);
+            // Code has no styles to keep.
+            let code = code_lines(&blocks);
+            if code.contains(&true) {
+                continue;
+            }
+            let md = write(&blocks, &code);
+            let read = parse(&md);
+            assert_eq!(read.len(), blocks.len(), "{md}");
+            for (r, b) in read.iter().zip(&blocks) {
+                assert_eq!(
+                    (r.list, r.indent, r.number),
+                    (b.list, b.indent, b.number),
+                    "{md}"
+                );
+                let cells = |b: &Block| b.cells.iter().map(looks).collect::<Vec<_>>();
+                assert_eq!(cells(r), cells(b), "{md}");
+                for (r, b) in r.cells.iter().zip(&b.cells) {
+                    // A typed address reads as a link.
+                    let link = b.style.link.clone().or_else(|| {
+                        let url = r.style.link.clone()?;
+                        r.style
+                            .link
+                            .clone()
+                            .filter(|_| address_len(&url.chars().collect::<Vec<_>>()) > 0)
+                    });
+                    assert_eq!(r.style.link, link, "{md}");
+                }
+            }
+        }
+    }
+
+    /// Random editing never panics; what it leaves is stable when stored
+    /// and read, and an edit is reported exactly when something changed.
+    #[test]
+    fn random_editing_is_stable() {
+        let mut rng = Rng(3);
+        for _ in 0..400 {
+            let md: String = (0..12).map(|_| rng.pick(PIECES)).collect();
+            let mut c = Content::with_text(&md);
+            for _ in 0..12 {
+                let at = Pos::new(rng.below(4), rng.below(8));
+                let select = rng.below(2) == 0;
+                let some = rng.pick(PIECES).to_string();
+                let action = match rng.below(13) {
+                    0 | 1 => Action::MoveTo { at, select },
+                    2 => Action::SelectWord(at),
+                    3 => Action::Insert(some),
+                    4 => Action::Paste(some),
+                    5 => Action::Enter,
+                    6 => Action::Backspace,
+                    7 => Action::Delete,
+                    8 | 9 => Action::Format(rng.pick(&[
+                        Command::Bold,
+                        Command::Underline,
+                        Command::Bullets,
+                        Command::Numbers,
+                        Command::Indent,
+                        Command::Outdent,
+                        Command::Link,
+                    ])),
+                    10 => Action::LinkSubmit,
+                    11 => Action::Move {
+                        motion: rng.pick(&[Motion::Left, Motion::Right, Motion::WordLeft]),
+                        select,
+                    },
+                    _ => Action::LinkInput(some),
+                };
+                let (before, version) = (c.text(), c.version());
+                let changed = c.perform(action);
+                assert!(changed || c.text() == before);
+                assert_eq!(changed, c.version() != version);
+                let _ = c.selected_text();
+                round_trip(&c.text());
+            }
+        }
     }
 }

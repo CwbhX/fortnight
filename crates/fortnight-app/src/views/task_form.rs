@@ -105,15 +105,7 @@ impl EditForm {
             subtasks: subtasks.clone(),
             new_subtask: String::new(),
             notes: rich_notes::Content::with_text(&text),
-            // As the editor writes them (Markdown is tidied), so untouched
-            // notes count as unchanged.
-            original_split: (
-                subtasks,
-                rich_notes::Content::with_text(&text)
-                    .text()
-                    .trim()
-                    .to_string(),
-            ),
+            original_split: (subtasks, text),
             error: None,
         }
     }
@@ -250,7 +242,9 @@ impl EditForm {
             Message::EditTitle(s) => self.title = s.clone(),
             Message::EditProject(s) | Message::PickProject(s) => self.project = s.clone(),
             Message::EditEstimate(s) => self.estimate = s.clone(),
-            Message::EditNotes(action) => self.notes.perform(action.clone()),
+            Message::EditNotes(action) => {
+                self.notes.perform(action.clone());
+            }
             Message::SetPriority(p) => {
                 self.priority = priority_level(*p);
                 self.priority_picked = true;
@@ -663,6 +657,22 @@ mod tests {
         assert_eq!(
             open_projects(&[a, e, d, b, f]),
             ["Home", "home", "Work", "work"]
+        );
+    }
+
+    /// Ticking a subtask leaves the notes around it as they were.
+    #[test]
+    fn a_ticked_subtask_does_not_rewrite_the_notes() {
+        let task = Task {
+            title: "t".into(),
+            notes: "14. November *or*\n* so_\n\n- [ ] sub".into(),
+            ..Task::default()
+        };
+        let mut form = EditForm::from_task(&task);
+        form.subtasks[0].done = true;
+        assert_eq!(
+            form.apply(&task).unwrap().notes,
+            task.notes.replace("[ ]", "[x]")
         );
     }
 }

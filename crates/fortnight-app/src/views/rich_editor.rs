@@ -14,7 +14,8 @@
 //! paste go through the clipboard as Markdown. A click on a link with
 //! `Ctrl` or `⌘` held opens it (`on_link`); a plain click puts the caret
 //! there and shows a popup above it with the address, Open and Edit
-//! (which opens `⌘K`'s prompt).
+//! (which opens `⌘K`'s prompt). `Escape` closes the popup, or else leaves
+//! the editor.
 //!
 //! The widget works with iced's own renderer only, whose paragraphs are
 //! cosmic-text buffers.
@@ -36,11 +37,11 @@ use iced::keyboard::{self, key::Named};
 use iced::time::{Duration, Instant};
 use iced::widget::text_editor::Status;
 use iced::{
-    Border, Element, Event, Font, Length, Padding, Pixels, Point, Rectangle, Size, Theme, Vector,
-    window,
+    Border, Color, Element, Event, Font, Length, Padding, Pixels, Point, Rectangle, Size, Theme,
+    Vector, window,
 };
 
-use super::rich_notes::{Action, Block, Command, Content, List, Motion, Pos, href};
+use super::rich_notes::{Action, Block, Command, Content, List, Motion, Pos, Style, href};
 use crate::theme;
 
 /// The indentation of one level.
@@ -158,8 +159,8 @@ impl Focus {
 #[derive(Debug)]
 struct Laid {
     /// What it was laid out from: the block, its number, the text area's
-    /// width and the text size.
-    source: (Block, u32, f32, f32),
+    /// width, the text size and the accent (links are laid out in it).
+    source: (Block, u32, f32, f32, Color),
     paragraph: Paragraph,
     marker: Option<Paragraph>,
     /// The width of the marker's column.
@@ -187,13 +188,18 @@ impl Laid {
         let gutter = marker
             .as_ref()
             .map_or(0.0, |m| gutter(block.list).max(m.min_width() + MARKER_GAP));
-        let runs = block.runs();
+        let runs: Vec<(String, Style)> = block
+            .runs()
+            .into_iter()
+            .map(|(t, style)| (one_line(&t), style))
+            .collect();
+        let accent = theme::accent_color();
         let spans: Vec<Span<'_, (), Font>> = runs
             .iter()
             .map(|(t, style)| {
                 let span = Span::new(t.as_str()).font(style.font());
                 if style.link.is_some() {
-                    span.color(theme::accent_color())
+                    span.color(accent)
                 } else {
                     span
                 }
@@ -203,7 +209,7 @@ impl Laid {
         let paragraph = Paragraph::with_spans(text(spans.as_slice(), text_width, size));
         let height = paragraph.min_bounds().height.max(line_height(size));
         Laid {
-            source: (block.clone(), number, width, size),
+            source: (block.clone(), number, width, size, accent),
             paragraph,
             marker,
             gutter,
@@ -218,9 +224,23 @@ impl Laid {
     }
 
     fn made_for(&self, block: &Block, number: u32, width: f32, size: f32) -> bool {
-        let (b, n, w, s) = &self.source;
-        b == block && *n == number && *w == width && *s == size
+        let (b, n, w, s, accent) = &self.source;
+        b == block && *n == number && *w == width && *s == size && *accent == theme::accent_color()
     }
+}
+
+/// `text` for one paragraph: the characters cosmic-text breaks lines at,
+/// even within one, as others of the same length in bytes (it places the
+/// caret and clicks by bytes).
+fn one_line(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '\u{2029}' => '\u{2028}',
+            '\u{85}' => '\u{a0}',
+            '\r' | '\u{1c}'..='\u{1e}' => ' ',
+            c => c,
+        })
+        .collect()
 }
 
 #[derive(Debug, Default)]
@@ -230,8 +250,8 @@ struct State {
     dragging: bool,
     modifiers: keyboard::Modifiers,
     /// What the layout was made for: the content's id and version, the
-    /// width and the text size.
-    made_for: Option<(u64, u64, f32, f32)>,
+    /// width, the text size and the accent.
+    made_for: Option<(u64, u64, f32, f32, Color)>,
     blocks: Vec<Laid>,
     placeholder: Paragraph,
     /// What the placeholder was laid out from: its text, width and size.
@@ -241,6 +261,9 @@ struct State {
     last_status: Option<Status>,
     /// The popup over a clicked link.
     menu: Option<Menu>,
+    /// What an input method is composing (an accent, Japanese), not yet
+    /// typed: iced shows it at the caret.
+    preedit: Option<input_method::Preedit>,
 }
 
 /// The popup over a link clicked without `Ctrl`/`⌘`: Open or Edit.
@@ -334,8 +357,7 @@ impl operation::Focusable for State {
     }
 
     fn unfocus(&mut self) {
-        self.focus = None;
-        self.dragging = false;
+        self.leave();
     }
 }
 
@@ -373,6 +395,13 @@ fn col_of(plain: &str, byte: usize) -> usize {
 }
 
 impl State {
+    /// Gives up the focus, and what goes with it.
+    fn leave(&mut self) {
+        self.focus = None;
+        self.dragging = false;
+        self.preedit = None;
+    }
+
     /// Lays the content out at `width`. Lines that haven't changed (the
     /// same at the start and at the end) keep their layout, so typing
     /// lays out only the line typed in.
@@ -548,7 +577,13 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for RichEditor<'_, Message>
         let limits = limits.width(Length::Fill).height(Length::Shrink);
         let width = limits.max().width;
         let inner = (width - self.padding.x()).max(1.0);
-        let made_for = (self.content.id(), self.content.version(), inner, self.size);
+        let made_for = (
+            self.content.id(),
+            self.content.version(),
+            inner,
+            self.size,
+            theme::accent_color(),
+        );
         if state.made_for != Some(made_for) {
             state.lay_out(self.content, inner, self.size, self.placeholder);
             state.made_for = Some(made_for);
@@ -609,12 +644,12 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for RichEditor<'_, Message>
                                 Size::new(1.0, h),
                             ),
                             purpose: input_method::Purpose::Normal,
-                            preedit: None,
+                            preedit: state.preedit.as_ref().map(input_method::Preedit::as_ref),
                         }
                     }
                     _ => InputMethod::Disabled,
                 };
-                shell.request_input_method::<&str>(&ime);
+                shell.request_input_method(&ime);
             }
             Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => state.modifiers = *m,
             // `Ctrl`-click on a Mac can arrive as a right click.
@@ -637,8 +672,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for RichEditor<'_, Message>
                 }
                 let Some(p) = cursor.position_over(bounds) else {
                     if state.focus.is_some() {
-                        state.focus = None;
-                        state.dragging = false;
+                        state.leave();
                         shell.request_redraw();
                     }
                     return;
@@ -686,6 +720,24 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for RichEditor<'_, Message>
             Event::Mouse(mouse::Event::CursorMoved { position }) if state.dragging => {
                 let at = state.hit(local(*position));
                 publish(shell, Action::MoveTo { at, select: true });
+            }
+            Event::InputMethod(
+                event @ (input_method::Event::Opened | input_method::Event::Closed),
+            ) => {
+                state.preedit = (matches!(event, input_method::Event::Opened)
+                    && state.focus.is_some())
+                .then(input_method::Preedit::new);
+                shell.request_redraw();
+            }
+            Event::InputMethod(input_method::Event::Preedit(content, selection))
+                if state.focus.is_some() =>
+            {
+                state.preedit = Some(input_method::Preedit {
+                    content: content.clone(),
+                    selection: selection.clone(),
+                    text_size: Some(Pixels(self.size)),
+                });
+                shell.request_redraw();
             }
             Event::InputMethod(input_method::Event::Commit(s)) if state.focus.is_some() => {
                 publish(shell, Action::Insert(s.clone()));
@@ -769,12 +821,13 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for RichEditor<'_, Message>
                         }));
                     }
                     keyboard::Key::Named(Named::Escape) => {
-                        state.focus = None;
-                        state.dragging = false;
-                        state.menu = None;
+                        // The popup first. Captured, as by iced's inputs:
+                        // it doesn't also close the form around the editor.
+                        if state.menu.take().is_none() {
+                            state.leave();
+                        }
                         shell.request_redraw();
-                        // Not captured: Escape also does what it does
-                        // around the editor.
+                        shell.capture_event();
                         return;
                     }
                     keyboard::Key::Named(Named::ArrowLeft) => actions.push(moving(if line {
@@ -858,7 +911,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for RichEditor<'_, Message>
         let text_bounds = bounds.shrink(self.padding);
         let at = |p: Point| Point::new(text_bounds.x + p.x, text_bounds.y + p.y);
 
-        if self.content.is_empty() {
+        let composing = state
+            .preedit
+            .as_ref()
+            .is_some_and(|p| !p.content.is_empty());
+        if self.content.is_empty() && !composing {
             renderer.fill_paragraph(
                 &state.placeholder,
                 at(Point::ORIGIN),
@@ -1333,5 +1390,160 @@ mod tests {
         let mid = Point::new((start.x + end.x) / 2.0, start.y + h / 2.0);
         assert_eq!(state.link_at(mid).as_deref(), Some("https://x.y"));
         assert_eq!(state.link_at(Point::new(1.0, h / 2.0)), None);
+    }
+
+    /// The caret is placed right around characters cosmic-text breaks lines
+    /// at.
+    #[test]
+    fn line_separators_in_a_line_do_not_break_it() {
+        for md in ["ab\u{2029}cd", "ab\u{85}cd", "ab\rcd", "ab\u{1c}cd"] {
+            let (_, state) = laid_out(md, 300.0);
+            for col in [0, 1, 3, 4, 5] {
+                let at = Pos::new(0, col);
+                let (p, h) = state.caret(at, SIZE);
+                assert_eq!(
+                    state.hit(Point::new(p.x + 0.5, p.y + h / 2.0)),
+                    at,
+                    "{md:?}"
+                );
+            }
+        }
+    }
+
+    /// Links are laid out in the accent: another one lays them out again.
+    #[test]
+    fn a_layout_is_for_one_accent() {
+        let (content, mut state) = laid_out("[a](https://x.y)", 300.0);
+        let made_for = |s: &State| {
+            let laid = &s.blocks[0];
+            laid.made_for(&content.blocks()[0], 0, 300.0, SIZE)
+        };
+        assert!(made_for(&state));
+        state.blocks[0].source.4 = Color::BLACK;
+        assert!(!made_for(&state));
+    }
+
+    /// The editor in a window, as iced keeps it, with the focus.
+    struct Stage {
+        content: Content,
+        tree: widget::Tree,
+        renderer: iced::Renderer,
+    }
+
+    impl Stage {
+        fn new(md: &str) -> Self {
+            let content = Content::with_text(md);
+            let mut tree = widget::Tree::new(Self::view(&content));
+            tree.state.downcast_mut::<State>().focus = Some(Focus::now());
+            Stage {
+                content,
+                tree,
+                renderer: iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+                    theme::FONT,
+                    Pixels(SIZE),
+                )),
+            }
+        }
+
+        fn view(content: &Content) -> Element<'_, Action> {
+            rich_editor(content, |a| a)
+                .on_link(|_| Action::Enter)
+                .into()
+        }
+
+        fn state(&self) -> &State {
+            self.tree.state.downcast_ref::<State>()
+        }
+
+        /// Sends `event` with the pointer at `at`: whether it was captured,
+        /// and what is being composed at the caret.
+        fn send(&mut self, event: Event, at: Point) -> (bool, Option<String>) {
+            let window = Size::new(300.0, 200.0);
+            let mut element = Self::view(&self.content);
+            let node = element.as_widget_mut().layout(
+                &mut self.tree,
+                &self.renderer,
+                &layout::Limits::new(Size::ZERO, window),
+            );
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut self.tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &self.renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(window),
+            );
+            let composing = match shell.input_method() {
+                InputMethod::Enabled {
+                    preedit: Some(p), ..
+                } => Some(p.content.clone()),
+                _ => None,
+            };
+            let captured = shell.is_event_captured();
+            drop(element);
+            for action in messages {
+                self.content.perform(action);
+            }
+            (captured, composing)
+        }
+
+        fn escape(&mut self) -> bool {
+            let key = keyboard::Key::Named(Named::Escape);
+            let event = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            });
+            self.send(event, Point::ORIGIN).0
+        }
+
+        /// The next frame: what is composed at the caret.
+        fn frame(&mut self) -> Option<String> {
+            let now = Event::Window(window::Event::RedrawRequested(Instant::now()));
+            self.send(now, Point::ORIGIN).1
+        }
+    }
+
+    /// `Escape` closes the link popup, then leaves the editor; only then is
+    /// it for what is around it (the task form, which it closes).
+    #[test]
+    fn escape_goes_one_step_at_a_time() {
+        let mut stage = Stage::new("[docs](https://x.y)");
+        let click = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        stage.send(click, Point::new(20.0, 20.0));
+        assert!(stage.state().menu.is_some());
+        assert!(stage.escape());
+        assert!(stage.state().menu.is_none() && stage.state().focus.is_some());
+        assert!(stage.escape());
+        assert!(stage.state().focus.is_none());
+        assert!(!stage.escape());
+    }
+
+    /// What an input method composes is passed on for iced to show, until
+    /// it is typed or the editor loses the focus.
+    #[test]
+    fn composed_text_shows_at_the_caret() {
+        let ime = |e| Event::InputMethod(e);
+        let compose = || ime(input_method::Event::Preedit("に".into(), Some(0..3)));
+        let mut stage = Stage::new("");
+        stage.send(ime(input_method::Event::Opened), Point::ORIGIN);
+        stage.send(compose(), Point::ORIGIN);
+        assert_eq!(stage.frame().as_deref(), Some("に"));
+        assert_eq!(stage.content.text(), "");
+        stage.send(ime(input_method::Event::Closed), Point::ORIGIN);
+        stage.send(ime(input_method::Event::Commit("日".into())), Point::ORIGIN);
+        assert_eq!(stage.frame(), None);
+        assert_eq!(stage.content.text(), "日");
+        stage.send(compose(), Point::ORIGIN);
+        assert!(stage.escape());
+        assert!(stage.state().preedit.is_none());
     }
 }
