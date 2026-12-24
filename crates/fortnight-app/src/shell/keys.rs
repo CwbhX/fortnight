@@ -84,11 +84,6 @@ impl Keys {
         }
     }
 
-    /// Either key is unlocked.
-    pub(crate) fn any_open(&self) -> bool {
-        self.main.key.is_some() || self.decision.key.is_some()
-    }
-
     fn slot(&self, which: settings::Which) -> &Slot {
         match which {
             settings::Which::Main => &self.main,
@@ -108,6 +103,12 @@ impl Keys {
         api_key::check(llm, &[&self.main.saved()])
     }
 
+    /// The decision endpoint `llm` can use neither its own key nor the main
+    /// one as they are.
+    fn check_decision(&self, llm: &LlmSettings) -> Result<(), KeyProblem> {
+        api_key::check(llm, &[&self.decision.saved(), &self.main.saved()])
+    }
+
     pub(super) fn client_for(
         &self,
         llm: &LlmSettings,
@@ -125,8 +126,7 @@ impl Keys {
         &self,
         llm: &LlmSettings,
     ) -> Result<(Arc<dyn LlmClient>, Option<String>), String> {
-        api_key::check(llm, &[&self.decision.saved(), &self.main.saved()])
-            .map_err(|e| e.to_string())?;
+        self.check_decision(llm).map_err(|e| e.to_string())?;
         let config =
             api_key::decision_config(llm, self.main.key.as_ref(), self.decision.key.as_ref());
         let host = config.endpoint_host();
@@ -184,6 +184,7 @@ impl Ready {
         if !self.decision_active() {
             return None;
         }
+        self.keys.check_decision(&self.settings.decision_llm).ok()?;
         let config = api_key::decision_config(
             &self.settings.decision_llm,
             self.keys.main.key.as_ref(),
@@ -213,6 +214,9 @@ impl Ready {
     pub(crate) fn lock(&mut self) {
         self.keys.main.key = None; // dropping the SecretString zeroizes it
         self.keys.decision.key = None;
+        self.unlock_seq += 1;
+        self.key_save_seq += 1;
+        self.test_seq += 1;
         self.reports.abort_all();
         for handle in self.key_requests.drain(..) {
             handle.abort();
@@ -221,6 +225,7 @@ impl Ready {
         self.suggest.cancel();
         self.abort_model_requests();
         self.testing = false;
+        self.saving_key = false;
         self.key_message = None;
     }
 
@@ -247,6 +252,9 @@ impl Ready {
     /// Opens both saved keys with `password`. Fails only if it opens
     /// neither.
     pub(crate) fn unlock(&mut self, password: SecretString) -> Task<Message> {
+        self.unlock_seq += 1;
+        let seq = self.unlock_seq;
+        self.unlock_view.set_busy(true);
         let main = self.key_file(settings::Which::Main);
         let decision = self.key_file(settings::Which::Decision);
         blocking(
@@ -254,15 +262,21 @@ impl Ready {
                 (Err(e), Err(_) | Ok(None)) | (Ok(None), Err(e)) => Err(e),
                 (main, decision) => Ok((main.ok().flatten(), decision.ok().flatten())),
             },
-            Message::Unlocked,
+            move |res| Message::Unlocked(seq, res),
         )
     }
 
     /// The unlock prompt's answer: the keys it opened, or why not.
     pub(crate) fn unlocked(
         &mut self,
+        seq: u64,
         result: Result<(Option<ApiKey>, Option<ApiKey>), VaultError>,
     ) -> Task<Message> {
+        // Ignore stale or cancelled unlock completions (after Cancel or Lock).
+        if seq != self.unlock_seq || !self.unlocking {
+            self.local = true;
+            return Task::none();
+        }
         match result {
             Ok((main, decision)) => {
                 if let Some(key) = main {
@@ -277,15 +291,27 @@ impl Ready {
                 self.reset_backoff();
                 return Task::batch([self.catch_up(), load_models()]);
             }
-            // A check that ends after the prompt was cancelled says nothing.
-            Err(e) if self.unlocking => self.unlock_view.set_error(e.to_string()),
-            Err(_) => {}
+            Err(e) => self.unlock_view.set_error(e.to_string()),
         }
         self.catch_up()
     }
 
     /// A key `set_key` saved, or why it couldn't.
-    pub(crate) fn key_saved(&mut self, result: Result<NewKey, VaultError>) -> Task<Message> {
+    pub(crate) fn key_saved(
+        &mut self,
+        seq: u64,
+        result: Result<NewKey, VaultError>,
+    ) -> Task<Message> {
+        if seq != self.key_save_seq {
+            // A save that raced with Lock or Remove must not leave its key
+            // unlocked in memory, but its file is there now.
+            if let Ok(saved) = result {
+                let on_disk = Slot::open(&self.key_path(saved.which));
+                *self.keys.slot_mut(saved.which) = on_disk;
+            }
+            return Task::none();
+        }
+        self.saving_key = false;
         match result {
             Ok(saved) => {
                 let other = other(saved.which);
@@ -319,6 +345,9 @@ impl Ready {
         password: SecretString,
         which: settings::Which,
     ) -> Task<Message> {
+        self.key_save_seq += 1;
+        let seq = self.key_save_seq;
+        self.saving_key = true;
         self.key_message = None;
         let path = self.key_path(which);
         let other = self.key_file(other(which));
@@ -334,12 +363,14 @@ impl Ready {
                     other,
                 })
             },
-            Message::KeySaved,
+            move |res| Message::KeySaved(seq, res),
         )
     }
 
     /// Removes the `which` key file and forgets the key (Settings).
     pub(super) fn remove_key(&mut self, which: settings::Which) -> Task<Message> {
+        self.key_save_seq += 1;
+        self.saving_key = false;
         match vault::remove(&self.key_path(which)) {
             Ok(()) => {
                 *self.keys.slot_mut(which) = Slot::default();
@@ -379,7 +410,7 @@ fn open(
 /// Runs blocking work (Argon2) off the UI thread.
 fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, VaultError> + Send + 'static,
-    done: fn(Result<T, VaultError>) -> Message,
+    done: impl Fn(Result<T, VaultError>) -> Message + Send + 'static,
 ) -> Task<Message> {
     Task::perform(
         async move {

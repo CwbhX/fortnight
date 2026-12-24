@@ -160,8 +160,9 @@ fn key_file(
 /// and `decision` have their keys. `saved` is the main endpoint in the
 /// settings. `has_env_key`: the main key comes from the environment.
 ///
-/// A saved main key for another host than `llm`'s is an error, before any
-/// password is asked for.
+/// The saved main key isn't used when the run names another host (its flags
+/// or the environment). One that isn't for the saved endpoint either is an
+/// error, before any password is asked for.
 fn key_files(
     data_dir: &Path,
     saved: &LlmSettings,
@@ -177,7 +178,10 @@ fn key_files(
     // A keyless or local endpoint (Ollama, LM Studio) needs no key: its
     // file isn't opened, so there is no password prompt. The environment
     // keys still apply to a local one, for a local proxy.
-    let main_needed = secure::needs_saved_key(llm) && !has_env_key;
+    let named_another_host = host_of(&llm.base_url) != host_of(&saved.base_url);
+    let main_needed = secure::needs_saved_key(llm)
+        && !has_env_key
+        && (!named_another_host || main.as_ref().is_some_and(|(_, host)| is_for(host, llm)));
     if main_needed
         && let Some((_, host)) = &main
         && !is_for(host, llm)
@@ -241,8 +245,9 @@ fn connect_error(e: LlmError) -> CliError {
     }
 }
 
-/// The client for these settings, with this key if it is for their host. Not configured is a usage error (exit 2), any other problem a
-/// failure (exit 1).
+/// The client for these settings, with this key if it is for their host.
+/// Not configured is a usage error (exit 2), any other problem a failure
+/// (exit 1).
 pub fn build_client(llm: &LlmSettings, key: Option<&ApiKey>) -> CliResult<LlmHandle> {
     let config = api_key::main_config(llm, key);
     let host = config.endpoint_host();
@@ -296,9 +301,14 @@ pub fn connect_with(
     uses_decision: bool,
     process: Process<'_>,
 ) -> CliResult<LlmHandle> {
-    let flags_name_endpoint =
-        flags.protocol.is_some() || flags.base_url.is_some() || flags.model.is_some();
-    let decision = if uses_decision && !flags_name_endpoint {
+    let get = |name: &str| (process.var)(name).filter(|v| !v.trim().is_empty());
+    let endpoint_overridden = flags.protocol.is_some()
+        || flags.base_url.is_some()
+        || flags.model.is_some()
+        || get("FORTNIGHT_LLM_PROTOCOL").is_some()
+        || get("FORTNIGHT_LLM_BASE_URL").is_some()
+        || get("FORTNIGHT_LLM_MODEL").is_some();
+    let decision = if uses_decision && !endpoint_overridden {
         decision.clone()
     } else {
         LlmSettings::default()
@@ -824,7 +834,12 @@ mod tests {
             ..LlmArgs::default()
         };
         let other = to("https://other.example/v1");
-        let err = connect(&saved, &none, &other, &dir, false, &mut no_prompt())
+        let h = connect(&saved, &none, &other, &dir, false, &mut no_prompt()).unwrap();
+        assert_eq!(h.main.host.as_deref(), Some("other.example"));
+        // Saved settings that moved to another host than the key's say so.
+        let moved = settings("https://other.example/v1", false);
+        let flags = LlmArgs::default();
+        let err = connect(&moved, &none, &flags, &dir, false, &mut no_prompt())
             .err()
             .unwrap();
         assert_eq!(err.code, 1);
@@ -967,5 +982,34 @@ mod tests {
     fn password_stdin_keeps_trailing_spaces() {
         let got = read_password(true, &mut &b"pass word \r\n"[..], &mut no_prompt()).unwrap();
         assert_eq!(got.expose_secret(), "pass word ");
+    }
+
+    #[test]
+    fn env_endpoint_override_bypasses_saved_decision_model() {
+        let dir = temp_dir("env-bypass-decision");
+        let saved = settings("http://localhost:11434/v1", true);
+        let decision = settings("https://decision.example/v1", false);
+        vault::save(
+            &vault::decision_key_path(&dir),
+            &key("sk-dec", "https://decision.example/v1"),
+            &secret("pw-pw-pw-pw"),
+        )
+        .unwrap();
+        let h = connect_with(
+            &saved,
+            &decision,
+            &LlmArgs::default(),
+            &dir,
+            true,
+            Process {
+                var: &|n| (n == "FORTNIGHT_LLM_MODEL").then(|| "override-model".to_string()),
+                keys: (None, None),
+                stdin: &mut &b""[..],
+                prompt: &mut no_prompt(),
+            },
+        )
+        .unwrap();
+        assert!(h.decision.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

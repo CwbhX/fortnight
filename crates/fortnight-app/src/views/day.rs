@@ -81,7 +81,7 @@
 use std::cmp::Ordering;
 use std::time::{Duration, Instant};
 
-use fortnight_core::domain::{NewTask, Priority, Task, TaskId, TaskStatus};
+use fortnight_core::domain::{NewTask, Priority, Recurrence, Task, TaskId, TaskStatus};
 use fortnight_core::notes::subtask_counts;
 use fortnight_core::order;
 use fortnight_core::parse;
@@ -125,14 +125,26 @@ pub enum Message {
     /// Editing a task's notes.
     EditNotes(rich_notes::Action),
     SetPriority(Priority),
+    /// Set or clear how often the task repeats.
+    SetRecurrence(Option<Recurrence>),
+    /// Mark or unmark the task as private (not sent to AI).
+    TogglePrivate(bool),
     /// Open or close the due-date calendar.
     ToggleCalendar,
-    /// A click outside the open calendar.
+    /// A click outside the open due-date calendar.
     CloseCalendar,
-    /// Show the calendar month before (-1) or after (+1).
+    /// Show the due-date calendar month before (-1) or after (+1).
     CalendarMonth(i32),
     PickDue(Date),
     ClearDue,
+    /// Open or close the planned-day calendar.
+    TogglePlannedCalendar,
+    /// A click outside the open planned-day calendar.
+    ClosePlannedCalendar,
+    /// Show the planned-day calendar month before (-1) or after (+1).
+    PlannedCalendarMonth(i32),
+    PickPlanned(Date),
+    ClearPlanned,
     ToggleSubtask(usize, bool),
     RemoveSubtask(usize),
     EditNewSubtask(String),
@@ -169,26 +181,11 @@ pub enum Message {
     /// The pointer entered a card (or, while dragging, the space after the
     /// last card); while dragging, also sent on every move inside it.
     Enter(Spot),
-    /// The pointer left a card.
-    Leave(TaskId),
+    /// The pointer left a card or the end drop strip.
+    Leave(Spot),
     /// The mouse button went up anywhere: the drag (if any) is over, and
     /// the card lands where the landing line shows (`Drag::over`).
     EndDrag,
-}
-
-impl Message {
-    /// Pointer bookkeeping that changes no data: `main.rs` skips its
-    /// refresh for these, as they arrive with every mouse move.
-    pub fn is_pointer_move(&self) -> bool {
-        matches!(
-            self,
-            Message::Press(_)
-                | Message::Moved(_)
-                | Message::Enter(_)
-                | Message::Leave(_)
-                | Message::EndDrag
-        )
-    }
 }
 
 /// Where in the Tasks section a dragged card would land.
@@ -283,17 +280,41 @@ pub struct DayData {
     pub load: Option<ColumnLoad>,
 }
 
+/// How long the outgoing day is kept after a day switch so the horizontal
+/// slide finishes cleanly before it is dropped.
+const SLIDE_LINGER: Duration = Duration::from_millis(600);
+
+/// The day that just slid out, kept briefly for [`motion::slide`].
+#[derive(Debug)]
+struct PreviousDay {
+    data: DayData,
+    placement: Placement,
+    notes: rich_notes::Content,
+    editing: Option<EditForm>,
+    show_done: bool,
+    show_deleted: bool,
+    at: Instant,
+}
+
 #[derive(Debug, Default)]
 pub struct DayView {
     data: Option<DayData>,
     /// Where `data`'s tasks are shown, worked out in `load`.
     placement: Placement,
+    /// The previous day, kept briefly so switching days slides smoothly.
+    previous: Option<PreviousDay>,
     show_done: bool,
     show_deleted: bool,
     /// The keyboard selection highlight.
     selected: Option<TaskId>,
     /// The expanded row's form.
     editing: Option<EditForm>,
+    /// A task requested via [`Self::select_and_open`] that wasn't on the
+    /// currently loaded day yet (e.g. jumping from Search to another day).
+    pending_open: Option<TaskId>,
+    /// Recently closed forms, kept briefly so the card can collapse smoothly
+    /// back into its closed row instead of vanishing into an empty gap.
+    closing: Vec<(EditForm, Instant)>,
     /// The shown day's notes.
     notes: rich_notes::Content,
     /// The day `notes` belong to.
@@ -585,6 +606,8 @@ impl DayView {
             return;
         }
         let before = self.visible();
+        let day_changed = self.data.as_ref().is_some_and(|old| old.day != data.day);
+        let mut prev_notes = None;
         if self.notes_day != Some(data.day) {
             // Another day: what was typed on the last one is saved first.
             if self.notes_edited.take().is_some()
@@ -596,12 +619,17 @@ impl DayView {
             }
             // Back on a day left before its notes were saved: what was
             // typed, still to be saved.
-            if let Some(i) = self.notes_left.iter().position(|(d, _)| *d == data.day) {
-                let (_, text) = self.notes_left.remove(i);
-                self.notes = rich_notes::Content::with_text(&text);
-                self.notes_edited = Some(Instant::now());
-            } else {
-                self.notes = rich_notes::Content::with_text(&day_notes(&data, data.day));
+            let next_notes =
+                if let Some(i) = self.notes_left.iter().position(|(d, _)| *d == data.day) {
+                    let (_, text) = self.notes_left.remove(i);
+                    self.notes_edited = Some(Instant::now());
+                    rich_notes::Content::with_text(&text)
+                } else {
+                    rich_notes::Content::with_text(&day_notes(&data, data.day))
+                };
+            let old_notes = std::mem::replace(&mut self.notes, next_notes);
+            if day_changed {
+                prev_notes = Some(old_notes);
             }
             self.notes_day = Some(data.day);
         } else if self.notes_edited.is_none() {
@@ -614,9 +642,36 @@ impl DayView {
                 self.notes = rich_notes::Content::with_text(&stored);
             }
         }
+        let now = Instant::now();
         let placement = Placement::new(&data);
-        self.note_departures(&data, &placement, Instant::now());
-        self.placement = placement;
+        self.note_departures(&data, &placement, now);
+        if day_changed && let Some(old_data) = self.data.take() {
+            self.drag = None;
+            let prev_editing = self.editing.take_if(|form| {
+                matches!(
+                    placement.section_of_id(&data, form.id),
+                    None | Some(Section::Deleted)
+                )
+            });
+            self.previous = Some(PreviousDay {
+                data: old_data,
+                placement: std::mem::replace(&mut self.placement, placement),
+                notes: prev_notes.unwrap_or_default(),
+                editing: prev_editing,
+                show_done: self.show_done,
+                show_deleted: self.show_deleted,
+                at: now,
+            });
+        } else {
+            if self
+                .previous
+                .as_ref()
+                .is_some_and(|p| now.saturating_duration_since(p.at) >= SLIDE_LINGER)
+            {
+                self.previous = None;
+            }
+            self.placement = placement;
+        }
         self.data = Some(data);
 
         // A card that left the Tasks section sends no exit event.
@@ -633,6 +688,17 @@ impl DayView {
                 Some(_) => {}
             }
         }
+        let placement = &self.placement;
+        let data = self.data.as_ref();
+        self.closing.retain(|(f, at)| {
+            now.saturating_duration_since(*at) < CLOSING_LINGER
+                && data.is_some_and(|d| {
+                    !matches!(
+                        placement.section_of_id(d, f.id),
+                        None | Some(Section::Deleted)
+                    )
+                })
+        });
 
         if let Some(selected) = self.selected {
             let after = self.visible();
@@ -646,6 +712,10 @@ impl DayView {
                 });
             }
         }
+
+        if let Some(id) = self.pending_open.take() {
+            self.apply_select_and_open(id);
+        }
     }
 
     /// Notes the tasks that left a section between the data shown and
@@ -657,6 +727,7 @@ impl DayView {
             .filter(|old| (old.day, old.today) == (data.day, data.today))
         else {
             self.departures.clear();
+            self.closing.clear();
             return;
         };
         let now_in: std::collections::HashMap<TaskId, Section> = Section::ALL
@@ -714,24 +785,22 @@ impl DayView {
                 None => Action::None,
             },
             NavKey::Open => {
-                if let Some(task) = self.selected.and_then(|id| self.task(id))
-                    && self.editing.as_ref().is_none_or(|f| f.id != task.id)
-                    && let Some(data) = &self.data
+                if let Some(id) = self.selected
+                    && self.editing.as_ref().is_none_or(|f| f.id != id)
                 {
-                    self.editing = Some(open_form(task, &data.tasks, data.week_start));
-                    // The form replaces the card, which sends no exit.
-                    self.hovered = None;
+                    return self.switch_editing(id);
                 }
                 Action::None
             }
             NavKey::Close => {
                 if let Some(form) = self.editing.as_mut()
-                    && form.calendar.is_some()
+                    && (form.calendar.is_some() || form.planned_calendar.is_some())
                 {
-                    // Only the form's due calendar closes.
+                    // Only the form's open calendar closes.
                     form.calendar = None;
+                    form.planned_calendar = None;
                 } else if self.editing.is_some() {
-                    self.editing = None;
+                    self.close_editing();
                     self.hovered = None;
                 } else {
                     self.selected = None;
@@ -788,9 +857,16 @@ impl DayView {
                 }
                 Action::None
             }
-            Message::Leave(id) => {
-                if self.hovered == Some(id) {
+            Message::Leave(spot) => {
+                if let Spot::Before(id) = spot
+                    && self.hovered == Some(id)
+                {
                     self.hovered = None;
+                }
+                if let Some(drag) = self.drag.as_mut()
+                    && drag.over == Some(spot)
+                {
+                    drag.over = None;
                 }
                 Action::None
             }
@@ -818,13 +894,12 @@ impl DayView {
                 // The card is replaced by the form (or back) with no exit event.
                 self.hovered = None;
                 if self.editing.as_ref().is_some_and(|f| f.id == id) {
-                    self.editing = None;
+                    self.close_editing();
                     self.selected = None;
-                } else if let Some(task) = data.tasks.iter().find(|t| t.id == id) {
-                    self.editing = Some(open_form(task, &data.tasks, data.week_start));
-                    self.selected = Some(id);
+                    Action::None
+                } else {
+                    self.switch_editing(id)
                 }
-                Action::None
             }
             Message::EditQuickAdd(s) => {
                 self.quick_add = s;
@@ -860,7 +935,8 @@ impl DayView {
                 };
                 match form.apply(task) {
                     Ok(updated) if &updated == task => {
-                        self.saved();
+                        let id = form.id;
+                        self.saved(id);
                         Action::None
                     }
                     Ok(updated) => Action::Update(updated),
@@ -872,6 +948,7 @@ impl DayView {
             }
             Message::Delete => match self.editing.take() {
                 Some(form) => {
+                    self.closing.retain(|(f, _)| f.id != form.id);
                     self.selected = None;
                     self.hovered = None;
                     Action::SetStatus(form.id, TaskStatus::Dropped)
@@ -879,7 +956,7 @@ impl DayView {
                 None => Action::None,
             },
             Message::Close => {
-                self.editing = None;
+                self.close_editing();
                 self.selected = None;
                 self.hovered = None;
                 Action::None
@@ -899,17 +976,126 @@ impl DayView {
         }
     }
 
-    /// The task of the open form was stored (`Action::Update`): closes it.
-    /// Until then it stays open, so a failed write loses nothing typed.
-    pub fn saved(&mut self) {
-        self.editing = None;
-        self.selected = None;
-        self.hovered = None;
+    /// The form of task `id` was stored (`Action::Update`): closes it, unless
+    /// another one was opened over it (`switch_editing`). Until then it
+    /// stays, so a failed write loses nothing typed.
+    pub fn saved(&mut self, id: TaskId) {
+        if self.editing.as_ref().is_some_and(|f| f.id == id) {
+            self.close_editing();
+            self.selected = None;
+            self.hovered = None;
+        }
+    }
+
+    /// The form of task `id` could not be stored: if it was already closing
+    /// (`switch_editing`), it opens again with what was typed.
+    pub fn not_saved(&mut self, id: TaskId) {
+        if let Some(i) = self.closing.iter().position(|(f, _)| f.id == id) {
+            let (form, _) = self.closing.remove(i);
+            self.open_editing(form);
+            self.selected = Some(id);
+        }
     }
 
     /// The typed task was stored (`Action::Add`): empties the input.
     pub fn added(&mut self) {
         self.quick_add.clear();
+    }
+
+    /// Moves the currently open form into `self.closing` so it can collapse
+    /// smoothly back into its closed row.
+    fn close_editing(&mut self) {
+        let now = Instant::now();
+        self.closing
+            .retain(|(_, at)| now.saturating_duration_since(*at) < CLOSING_LINGER);
+        if let Some(form) = self.editing.take() {
+            self.closing.retain(|(f, _)| f.id != form.id);
+            self.closing.push((form, now));
+        }
+    }
+
+    /// Opens `form`, smoothly closing any previously open form.
+    fn open_editing(&mut self, form: EditForm) {
+        self.close_editing();
+        self.closing.retain(|(f, _)| f.id != form.id);
+        self.editing = Some(form);
+    }
+
+    /// Switches the open inline form to `target_id`. If another form is
+    /// already open, applies its edits first: valid changes are returned as
+    /// [`Action::Update`]; an invalid form stays open with its error so edits
+    /// are not silently lost.
+    fn switch_editing(&mut self, target_id: TaskId) -> Action {
+        let Some(data) = &self.data else {
+            return Action::None;
+        };
+        let Some(target) = data.tasks.iter().find(|t| t.id == target_id) else {
+            return Action::None;
+        };
+        let mut save_action = Action::None;
+        if let Some(old_form) = self.editing.as_mut()
+            && old_form.id != target_id
+            && let Some(old_task) = data.tasks.iter().find(|t| t.id == old_form.id)
+        {
+            match old_form.apply(old_task) {
+                Ok(updated) => {
+                    if &updated != old_task {
+                        save_action = Action::Update(updated);
+                    }
+                }
+                Err(e) => {
+                    old_form.error = Some(e);
+                    return Action::None;
+                }
+            }
+        }
+        let form = open_form(target, &data.tasks, data.week_start);
+        self.open_editing(form);
+        self.selected = Some(target_id);
+        self.hovered = None;
+        save_action
+    }
+
+    /// Selects `id` and opens its inline edit form if it is on the currently
+    /// loaded day; otherwise remembers it for the next [`Self::load`] (such as
+    /// jumping from Search to another day).
+    pub fn select_and_open(&mut self, id: TaskId) {
+        self.selected = Some(id);
+        if !self.apply_select_and_open(id) {
+            self.pending_open = Some(id);
+        }
+    }
+
+    /// Opens `id` on the currently loaded day if it is shown here. Returns
+    /// `true` if the task is shown on this day (even if Deleted).
+    fn apply_select_and_open(&mut self, id: TaskId) -> bool {
+        let Some(section) = self.section_of_id(id) else {
+            return false;
+        };
+        match section {
+            Section::Deleted => {
+                self.show_deleted = true;
+                self.selected = None;
+                self.pending_open = None;
+                true
+            }
+            _ => {
+                if section == Section::Done {
+                    self.show_done = true;
+                }
+                if self.editing.as_ref().is_none_or(|f| f.id != id)
+                    && let Some(data) = &self.data
+                    && let Some(task) = data.tasks.iter().find(|t| t.id == id)
+                {
+                    let form = open_form(task, &data.tasks, data.week_start);
+                    self.open_editing(form);
+                }
+                self.selected = Some(id);
+                self.hovered = None;
+                self.pending_open = None;
+                true
+            }
+        }
     }
 
     fn task(&self, id: TaskId) -> Option<&Task> {
@@ -933,73 +1119,41 @@ impl DayView {
         let Some(data) = &self.data else {
             return text("Loading…").style(theme::muted).into();
         };
-        // The gap under each panel.
-        let gap = theme::SPACING * 1.5;
-        let below =
-            |panel: Element<'a, Message>| container(panel).padding(iced::Padding::ZERO.bottom(gap));
-        let mut content = Column::new();
-
-        content = content.push(below(self.day_panel(data)));
-
-        content = content.push(below(self.day_notes_view(data)));
-
-        let collapsibles = [
-            (
-                Section::Done,
-                "Completed",
-                self.show_done,
-                Message::ToggleShowDone,
-            ),
-            (
-                Section::Deleted,
-                "Deleted",
-                self.show_deleted,
-                Message::ToggleShowDeleted,
-            ),
-        ];
-        // Always there, even empty: a footer that comes and goes would jolt
-        // the page each time a first task lands in it or a last one leaves.
-        for (section, label, open, toggle) in collapsibles {
-            let tasks = self.placement.tasks(data, section);
-            content = content.push(below(
-                self.collapsible(section, label, open, toggle, tasks, data),
-            ));
+        let current = DayPage {
+            data,
+            placement: &self.placement,
+            notes: &self.notes,
+            quick_add: &self.quick_add,
+            show_done: self.show_done,
+            show_deleted: self.show_deleted,
+            selected: self.selected,
+            editing: self.editing.as_ref(),
+            closing: &self.closing,
+            drag: self.drag.as_ref(),
+            hovered: self.hovered,
+            departures: &self.departures,
         }
-
-        // The last place's gap is part of the padding at the bottom.
-        let page = container(
-            content
-                .padding(iced::Padding {
-                    bottom: theme::SPACING * 2.0 - gap,
-                    ..iced::Padding::new(theme::SPACING * 2.0)
-                })
-                .max_width(theme::today_width()),
-        )
-        .center_x(Fill);
-        let mut layers = stack![page];
-        if let Some(drag) = self.dragging()
-            && let Some(at) = drag.at
-            && let Some(task) = data.tasks.iter().find(|t| t.id == drag.id)
-        {
-            let ghost = container(card_content(task, data.today, None))
-                .padding(CARD_PADDING)
-                .width(theme::today_width() - theme::SPACING * 6.0)
-                .style(|t: &Theme| container::Style {
-                    shadow: iced::Shadow {
-                        color: Color::BLACK.scale_alpha(0.35),
-                        offset: iced::Vector::new(0.0, 6.0),
-                        blur_radius: 16.0,
-                    },
-                    ..card_box(false, true, false)(t)
-                });
-            // Inert: the pointer is on it, and must reach the targets below.
-            layers = layers.push(pin(inert(ghost)).position(Point::new(at.x - 40.0, at.y - 22.0)));
-        }
-        let mut area = mouse_area(layers);
-        if self.drag.is_some() {
-            area = area.on_move(Message::Moved);
-        }
-        scrollable(area).height(Fill).into()
+        .view();
+        let previous = self.previous.as_ref().map(|prev| {
+            DayPage {
+                data: &prev.data,
+                placement: &prev.placement,
+                notes: &prev.notes,
+                quick_add: "",
+                show_done: prev.show_done,
+                show_deleted: prev.show_deleted,
+                selected: None,
+                editing: prev.editing.as_ref(),
+                closing: &[],
+                drag: None,
+                hovered: None,
+                departures: &[],
+            }
+            .view()
+        });
+        motion::slide(day_key(data.day) as i64, current, previous)
+            .fade_from(|theme: &Theme| theme.palette().background)
+            .into()
     }
 
     /// The open inline form's task, title and notes, for `main.rs`'s
@@ -1042,16 +1196,150 @@ impl DayView {
         }
     }
 
+    /// Drains every unsaved day's notes immediately (both previously left days
+    /// and any active typing on the shown day), for flushing on window close.
+    pub fn flush_notes(&mut self) -> Vec<(Date, String)> {
+        let mut out = std::mem::take(&mut self.notes_left);
+        if self.notes_edited.take().is_some()
+            && let Some(day) = self.notes_day
+        {
+            out.retain(|(d, _)| *d != day);
+            out.push((day, self.notes.text().trim_end().to_string()));
+        }
+        out
+    }
+
+    /// Shows a suggested priority on the inline form of task `id`.
+    pub fn set_suggested(&mut self, id: TaskId, priority: Option<Priority>) {
+        if let Some(form) = self.editing.as_mut().filter(|f| f.id == id) {
+            form.suggested = priority;
+        }
+    }
+
+    /// The task being dragged (past the threshold), if any.
+    #[cfg(test)]
+    fn dragging(&self) -> Option<&Drag> {
+        self.drag.as_ref().filter(|d| d.active)
+    }
+}
+
+/// Borrowed state needed to render one day page (either the live day or the
+/// outgoing day sliding off-screen).
+struct DayPage<'a> {
+    data: &'a DayData,
+    placement: &'a Placement,
+    notes: &'a rich_notes::Content,
+    quick_add: &'a str,
+    show_done: bool,
+    show_deleted: bool,
+    selected: Option<TaskId>,
+    editing: Option<&'a EditForm>,
+    closing: &'a [(EditForm, Instant)],
+    drag: Option<&'a Drag>,
+    hovered: Option<TaskId>,
+    departures: &'a [Departure],
+}
+
+impl<'a> DayPage<'a> {
+    fn view(&self) -> Element<'a, Message> {
+        let data = self.data;
+        // The gap under each panel.
+        let gap = theme::SPACING * 1.5;
+        let below =
+            |panel: Element<'a, Message>| container(panel).padding(iced::Padding::ZERO.bottom(gap));
+        let mut content = Column::new();
+
+        content = content.push(below(self.day_panel()));
+
+        content = content.push(below(self.day_notes_view()));
+
+        let collapsibles = [
+            (
+                Section::Done,
+                "Completed",
+                self.show_done,
+                Message::ToggleShowDone,
+            ),
+            (
+                Section::Deleted,
+                "Deleted",
+                self.show_deleted,
+                Message::ToggleShowDeleted,
+            ),
+        ];
+        // Always there, even empty: a footer that comes and goes would jolt
+        // the page each time a first task lands in it or a last one leaves.
+        for (section, label, open, toggle) in collapsibles {
+            let tasks = self.placement.tasks(data, section);
+            content = content.push(below(self.collapsible(section, label, open, toggle, tasks)));
+        }
+
+        // The last place's gap is part of the padding at the bottom.
+        let page = container(
+            content
+                .padding(iced::Padding {
+                    bottom: theme::SPACING * 2.0 - gap,
+                    ..iced::Padding::new(theme::SPACING * 2.0)
+                })
+                .max_width(theme::today_width()),
+        )
+        .center_x(Fill);
+        let mut layers = stack![page];
+        if let Some(drag) = self.dragging()
+            && let Some(at) = drag.at
+            && let Some(task) = data.tasks.iter().find(|t| t.id == drag.id)
+        {
+            let ghost = container(card_content(task, data.today, None))
+                .padding(CARD_PADDING)
+                .width(theme::today_width() - theme::SPACING * 6.0)
+                .style(|t: &Theme| container::Style {
+                    shadow: iced::Shadow {
+                        color: Color::BLACK.scale_alpha(0.35),
+                        offset: iced::Vector::new(0.0, 6.0),
+                        blur_radius: 16.0,
+                    },
+                    ..card_box(false, true, false)(t)
+                });
+            // Inert: the pointer is on it, and must reach the targets below.
+            layers = layers.push(pin(inert(ghost)).position(Point::new(at.x - 40.0, at.y - 22.0)));
+        }
+        let mut area = mouse_area(layers);
+        if self.drag.is_some() {
+            area = area.on_move(Message::Moved);
+        }
+        scrollable(area).width(Fill).height(Fill).into()
+    }
+
+    /// The open or recently-closed form for `id`, if any (and whether it is
+    /// currently open).
+    fn form_for(&self, id: TaskId) -> (bool, Option<&'a EditForm>) {
+        if let Some(form) = self.editing.filter(|f| f.id == id) {
+            return (true, Some(form));
+        }
+        let closing = self
+            .closing
+            .iter()
+            .rev()
+            .find(|(f, _)| f.id == id)
+            .map(|(f, _)| f);
+        (false, closing)
+    }
+
+    /// The task being dragged (past the threshold), if any.
+    fn dragging(&self) -> Option<&'a Drag> {
+        self.drag.filter(|d| d.active)
+    }
+
     /// The shown day's notes, saved as you type: "Today's Notes" on today,
     /// "Notes" on any other day. While not being edited (and not empty)
     /// they show formatted; a click edits them.
-    fn day_notes_view<'a>(&'a self, data: &'a DayData) -> Element<'a, Message> {
-        let heading = if data.day == data.today {
+    fn day_notes_view(&self) -> Element<'a, Message> {
+        let heading = if self.data.day == self.data.today {
             "Today's Notes"
         } else {
             "Notes"
         };
-        let editor = rich_editor(&self.notes, Message::EditDayNotes)
+        let editor = rich_editor(self.notes, Message::EditDayNotes)
             .id(NOTES_ID)
             .placeholder("What's on your mind?")
             .on_link(Message::OpenLink)
@@ -1060,7 +1348,7 @@ impl DayView {
             .size(theme::TEXT_BODY);
         let mut body = Column::new().spacing(8).push(editor);
         if let Some(prompt) =
-            rich_notes::link_prompt(&self.notes, NOTES_LINK_ID, Message::EditDayNotes)
+            rich_notes::link_prompt(self.notes, NOTES_LINK_ID, Message::EditDayNotes)
         {
             body = body.push(prompt);
         }
@@ -1077,7 +1365,8 @@ impl DayView {
     /// the weekday (accent on today), the date, the `+` and the load bar;
     /// under it the day's cards (or "Nothing planned") and the add-a-task
     /// input.
-    fn day_panel<'a>(&'a self, data: &'a DayData) -> Element<'a, Message> {
+    fn day_panel(&self) -> Element<'a, Message> {
+        let data = self.data;
         let name_style: fn(&Theme) -> text::Style = if data.day == data.today {
             theme::accent
         } else {
@@ -1113,7 +1402,7 @@ impl DayView {
         let day_tasks = self.placement.tasks(data, Section::Day);
         // Recommended tasks are the day's too: no "Nothing planned" then.
         let has_recommended = !self.placement.tasks(data, Section::Recommended).is_empty();
-        let quick_add = text_input("Add a task", &self.quick_add)
+        let quick_add = text_input("Add a task", self.quick_add)
             .id(QUICK_ADD_ID)
             .on_input(Message::EditQuickAdd)
             .on_submit(Message::SubmitQuickAdd)
@@ -1127,11 +1416,11 @@ impl DayView {
         )
         .padding(iced::Padding::ZERO.bottom(theme::SPACING / 2.0));
         let body = column![
-            self.recommended_part(data),
+            self.recommended_part(),
             motion::fold(day_tasks.is_empty() && !has_recommended, nothing).key(day_key(data.day)),
-            self.sortable_rows(day_tasks, data),
+            self.sortable_rows(day_tasks),
             quick_add,
-            self.overdue_part(data),
+            self.overdue_part(),
         ];
         panel::panel(head.into(), Some(body.into()))
     }
@@ -1140,7 +1429,8 @@ impl DayView {
     /// small heading, numbered, with a hairline between them and the rest
     /// of the day's tasks. Unfolds when there are any (or while they are
     /// being picked) and folds away after the last.
-    fn recommended_part<'a>(&'a self, data: &'a DayData) -> Element<'a, Message> {
+    fn recommended_part(&self) -> Element<'a, Message> {
+        let data = self.data;
         let recommended = self.placement.tasks(data, Section::Recommended);
         let picking = recommended.is_empty() && data.recommending && data.day >= data.today;
         let shown = !recommended.is_empty() || picking;
@@ -1164,7 +1454,7 @@ impl DayView {
             .style(theme::muted);
         let part = column![
             label,
-            self.rows(Section::Recommended, recommended, data, true),
+            self.rows(Section::Recommended, recommended, true),
             motion::fold(picking, picking_note),
             // The column's spacing is above it already.
             container(rule::horizontal(1).style(divider))
@@ -1181,7 +1471,8 @@ impl DayView {
     /// The bottom of the day's panel (today only): the overdue tasks under
     /// a small red heading, below a hairline. Unfolds when there are any
     /// and folds away after the last.
-    fn overdue_part<'a>(&'a self, data: &'a DayData) -> Element<'a, Message> {
+    fn overdue_part(&self) -> Element<'a, Message> {
+        let data = self.data;
         let overdue = self.placement.tasks(data, Section::Overdue);
         let shown = !overdue.is_empty();
         let mut label = row![
@@ -1203,7 +1494,7 @@ impl DayView {
             container(rule::horizontal(1).style(divider))
                 .padding(iced::Padding::ZERO.top(theme::SPACING)),
             label,
-            self.rows(Section::Overdue, overdue, data, false),
+            self.rows(Section::Overdue, overdue, false),
         ]
         .spacing(8);
         // Its last task fades away before it folds.
@@ -1213,22 +1504,10 @@ impl DayView {
             .into()
     }
 
-    /// Shows a suggested priority on the inline form of task `id`.
-    pub fn set_suggested(&mut self, id: TaskId, priority: Option<Priority>) {
-        if let Some(form) = self.editing.as_mut().filter(|f| f.id == id) {
-            form.suggested = priority;
-        }
-    }
-
-    /// The task being dragged (past the threshold), if any.
-    fn dragging(&self) -> Option<&Drag> {
-        self.drag.as_ref().filter(|d| d.active)
-    }
-
     /// A section's tasks as shown: with those that just left it back in
     /// their places, to be drawn going.
-    fn shown<'a>(
-        &'a self,
+    fn shown(
+        &self,
         section: Section,
         tasks: Vec<&'a Task>,
     ) -> Vec<(&'a Task, Option<&'a Departure>)> {
@@ -1241,7 +1520,7 @@ impl DayView {
 
     /// A row of `section`'s [`motion::list`]: going if it `left`, else
     /// coming from where it was if it just arrived.
-    fn item<'a>(
+    fn item(
         &self,
         section: Section,
         task: &Task,
@@ -1264,25 +1543,22 @@ impl DayView {
     }
 
     /// A list for a section's rows, `spacing` apart.
-    fn list<'a>(data: &DayData, spacing: f32) -> motion::List<'a, Message> {
+    fn list(&self, spacing: f32) -> motion::List<'a, Message> {
         motion::list()
             .spacing(spacing)
-            .key(day_key(data.day))
+            .key(day_key(self.data.day))
             .fade_from(theme::soft_fill)
     }
 
     /// The Tasks section's rows: open cards drag to rearrange; the open
     /// form stays as it is. A thin strip after the last card takes drops
     /// at the end.
-    fn sortable_rows<'a>(
-        &'a self,
-        tasks: Vec<&'a Task>,
-        data: &'a DayData,
-    ) -> Element<'a, Message> {
+    fn sortable_rows(&self, tasks: Vec<&'a Task>) -> Element<'a, Message> {
+        let data = self.data;
         let dragging = self.dragging();
         let over = dragging.and_then(|d| d.over);
         let any = !tasks.is_empty();
-        let mut list = Self::list(data, 3.0);
+        let mut list = self.list(3.0);
         for (task, left) in self.shown(Section::Day, tasks) {
             let id = task.id;
             let row: Element<'a, Message> = if left.is_some() {
@@ -1291,14 +1567,13 @@ impl DayView {
                     .padding(CARD_PADDING)
                     .width(Fill)
                     .style(card_box(!task.status.is_open(), false, false));
-                motion::unfold(false, column![drop_line(false), card].spacing(3))
+                let card = motion::expand(false, card, None)
                     .key(id as u64)
-                    .into()
-            } else if let Some(form) = self.editing.as_ref().filter(|f| f.id == id) {
-                motion::unfold(true, edit_card(task, form, data.today))
-                    .key(id as u64)
-                    .into()
+                    .surface(open_card_fill)
+                    .radius(panel::CARD_RADIUS);
+                column![drop_line(false), card].spacing(3).into()
             } else {
+                let (open, form) = self.form_for(id);
                 let held = dragging.is_some_and(|d| d.id == id);
                 let line = !held && over == Some(Spot::Before(id));
                 let card = container(card_content(task, data.today, None))
@@ -1309,19 +1584,30 @@ impl DayView {
                         held || (dragging.is_none() && self.hovered == Some(id)),
                         self.selected == Some(id),
                     ));
-                let mut area = mouse_area(column![drop_line(line), card].spacing(3))
+                let closed = mouse_area(card)
                     .on_press(Message::Press(id))
                     .on_enter(Message::Enter(Spot::Before(id)))
-                    .on_exit(Message::Leave(id))
+                    .on_exit(Message::Leave(Spot::Before(id)))
                     .interaction(if dragging.is_some() {
                         mouse::Interaction::Grabbing
                     } else {
                         mouse::Interaction::Pointer
                     });
+                let opened = form.map(|f| edit_card(task, f, data.today));
+                let expanded = motion::expand(open, closed, opened)
+                    .key(id as u64)
+                    .surface(open_card_fill)
+                    .radius(panel::CARD_RADIUS);
+                let col = column![drop_line(line), expanded].spacing(3);
+                let mut area = mouse_area(col);
                 if dragging.is_some() {
-                    area = area.on_move(move |_| Message::Enter(Spot::Before(id)));
+                    area = area
+                        .on_enter(Message::Enter(Spot::Before(id)))
+                        .on_move(move |_| Message::Enter(Spot::Before(id)))
+                        .on_exit(Message::Leave(Spot::Before(id)))
+                        .interaction(mouse::Interaction::Grabbing);
                 }
-                motion::unfold(false, area).key(id as u64).into()
+                area.into()
             };
             list = list.push(self.item(Section::Day, task, left, row));
         }
@@ -1333,7 +1619,8 @@ impl DayView {
         if dragging.is_some() {
             end = end
                 .on_enter(Message::Enter(Spot::End))
-                .on_move(|_| Message::Enter(Spot::End));
+                .on_move(|_| Message::Enter(Spot::End))
+                .on_exit(Message::Leave(Spot::End));
         }
         // Always the same shape, the strip folding away with no cards: a
         // list given a new place in the tree starts afresh, and a fresh
@@ -1346,15 +1633,15 @@ impl DayView {
     /// A collapsed section: a panel whose title bar opens it (arrow, name,
     /// count), with Delete all at the right of Deleted's when open and
     /// something is in it.
-    fn collapsible<'a>(
-        &'a self,
+    fn collapsible(
+        &self,
         section: Section,
         label: &'a str,
         open: bool,
         toggle: Message,
         tasks: Vec<&'a Task>,
-        data: &'a DayData,
     ) -> Element<'a, Message> {
+        let data = self.data;
         let toggle = button(
             row![
                 theme::disclosure(open),
@@ -1393,13 +1680,13 @@ impl DayView {
         // Built closed too, to be drawn folding away.
         let empty = tasks.is_empty();
         let list = if section == Section::Deleted {
-            let mut list = Self::list(data, 6.0);
+            let mut list = self.list(6.0);
             for (task, left) in self.shown(section, tasks) {
                 list = list.push(self.item(section, task, left, deleted_row(task)));
             }
             list.into()
         } else {
-            self.rows(section, tasks, data, false)
+            self.rows(section, tasks, false)
         };
         let nothing = text(match section {
             Section::Done => "Nothing completed",
@@ -1418,35 +1705,33 @@ impl DayView {
 
     /// The rows of a section. `ranked` (the Recommended section only)
     /// numbers them 1, 2, 3 in the order shown.
-    fn rows<'a>(
-        &'a self,
-        section: Section,
-        tasks: Vec<&'a Task>,
-        data: &'a DayData,
-        ranked: bool,
-    ) -> Element<'a, Message> {
-        let mut list = Self::list(data, 6.0);
+    fn rows(&self, section: Section, tasks: Vec<&'a Task>, ranked: bool) -> Element<'a, Message> {
+        let data = self.data;
+        let mut list = self.list(6.0);
         let mut rank = 0;
         for (task, left) in self.shown(section, tasks) {
-            // A task opening into its form grows from its card's height.
-            let (open, row) = match (left, &self.editing) {
+            // A task opening into its form expands smoothly from its card,
+            // and collapses back cleanly when closed.
+            let (open, closed, opened) = match left {
                 // Going: as it is now, with the rank it had.
-                (Some(d), _) => {
+                Some(d) => {
                     let rank = ranked.then_some(d.index + 1);
-                    (false, task_row(task, data.today, false, rank))
+                    (false, task_row(task, data.today, false, rank), None)
                 }
-                (None, Some(form)) if form.id == task.id => {
-                    rank += 1;
-                    (true, edit_card(task, form, data.today))
-                }
-                (None, _) => {
+                None => {
                     rank += 1;
                     let selected = self.selected == Some(task.id);
                     let rank = ranked.then_some(rank);
-                    (false, task_row(task, data.today, selected, rank))
+                    let closed = task_row(task, data.today, selected, rank);
+                    let (open, form) = self.form_for(task.id);
+                    let opened = form.map(|f| edit_card(task, f, data.today));
+                    (open, closed, opened)
                 }
             };
-            let row = motion::unfold(open, row).key(task.id as u64);
+            let row = motion::expand(open, closed, opened)
+                .key(task.id as u64)
+                .surface(open_card_fill)
+                .radius(panel::CARD_RADIUS);
             list = list.push(self.item(section, task, left, row));
         }
         list.into()
@@ -1502,6 +1787,14 @@ fn day_notes(data: &DayData, day: Date) -> String {
 
 /// How long typing must pause before Today's Notes are saved.
 const NOTES_SAVE_DELAY: Duration = Duration::from_millis(1200);
+
+/// How long a recently closed edit form is kept so the card can collapse
+/// smoothly back into its closed row.
+const CLOSING_LINGER: Duration = Duration::from_millis(600);
+
+fn open_card_fill(theme: &Theme) -> Color {
+    panel::card_fill(theme, false, false)
+}
 
 /// Padding inside a task card (and the inputs that sit with them).
 const CARD_PADDING: [u16; 2] = [10, 12];
@@ -1562,6 +1855,31 @@ fn card_content(task: &Task, today: Date, rank: Option<usize>) -> Row<'_, Messag
     }
     line = line.push(Space::new().width(Fill));
     let mut details: Vec<Element<'_, Message>> = Vec::new();
+    if task.private {
+        let lock = theme::icon(theme::Icon::Lock)
+            .width(13)
+            .height(13)
+            .style(|theme: &Theme, _| iced::widget::svg::Style {
+                color: Some(theme::muted_color(theme)),
+            });
+        details.push(
+            row![
+                lock,
+                text("Private").size(theme::TEXT_SMALL).style(theme::muted),
+            ]
+            .spacing(4)
+            .align_y(Center)
+            .into(),
+        );
+    }
+    if let Some(recurrence) = task.recurrence {
+        details.push(
+            text(format!("↻ {}", recurrence.label()))
+                .size(theme::TEXT_SMALL)
+                .style(theme::muted)
+                .into(),
+        );
+    }
     let (done, total) = subtask_counts(&task.notes);
     if total > 0 {
         details.push(
@@ -1764,20 +2082,12 @@ fn edit_card<'a>(task: &'a Task, form: &'a EditForm, today: Date) -> Element<'a,
         .align_y(Center),
     );
 
-    // A little air above and below so the card doesn't touch its
-    // neighbours (rows sit 2 px apart).
-    container(
-        container(body)
-            .padding(theme::SPACING * 1.25)
-            .width(Fill)
-            .style(|theme: &Theme| container::Style {
-                background: Some(panel::card_fill(theme, false, false).into()),
-                border: border::rounded(panel::CARD_RADIUS),
-                ..container::Style::default()
-            }),
-    )
-    .padding([theme::SPACING / 2.0, 0.0])
-    .into()
+    // The rounded card surface is drawn by `motion::expand`, so the form
+    // interior sits cleanly inside it with no corner clipping while animating.
+    container(body)
+        .padding(theme::SPACING * 1.25)
+        .width(Fill)
+        .into()
 }
 
 #[cfg(test)]
@@ -2259,7 +2569,7 @@ mod tests {
         };
         // Open until it is stored, so a failed write loses nothing typed.
         assert!(view.editing.is_some());
-        view.saved();
+        view.saved(updated.id);
         assert!(view.editing.is_none());
         assert_eq!(
             updated,
@@ -2474,6 +2784,30 @@ mod tests {
         assert_eq!(form.title, "typed");
         view.on_key(NavKey::Close);
         assert!(view.editing.is_none());
+    }
+
+    /// Opening another task saves the open form. The new form stays open once
+    /// that is stored; if it can't be, the old one comes back as typed.
+    #[test]
+    fn a_form_saved_by_opening_another_is_not_lost_if_the_write_fails() {
+        let switch = || {
+            let tasks = vec![task(1, "One", None), task(2, "Two", None)];
+            let mut view = loaded(tasks);
+            view.update(Message::Expand(1));
+            view.update(Message::EditTitle("One, edited".into()));
+            let Action::Update(updated) = view.update(Message::Expand(2)) else {
+                panic!("expected Update");
+            };
+            assert_eq!(updated.title, "One, edited");
+            view
+        };
+        let open = |v: &DayView| v.editing.as_ref().map(|f| (f.id, f.title.clone()));
+        let mut view = switch();
+        view.saved(1);
+        assert_eq!(open(&view), Some((2, "Two".into())));
+        let mut view = switch();
+        view.not_saved(1);
+        assert_eq!(open(&view), Some((1, "One, edited".into())));
     }
 
     /// Opening and closing the link prompt is no edit: nothing to save.
@@ -2720,10 +3054,10 @@ mod tests {
             iced::Pixels(14.0),
         ));
         let limits = layout::Limits::new(Size::ZERO, WINDOW);
-        // The scrollable's content: the first node down with siblings'
-        // parent, i.e. below the single-child wrappers.
+        // The current day's scrollable content: step into slot 0 of the root
+        // `motion::slide`, then below the single-child wrappers.
         fn content(node: &layout::Node) -> f32 {
-            let mut n = node;
+            let mut n = node.children().first().unwrap_or(node);
             while let [only] = n.children() {
                 n = only;
             }
@@ -2839,5 +3173,165 @@ mod tests {
             hs.iter().filter(|&&h| h < before - 1.0 && h > last).count() >= 3,
             "{hs:?}"
         );
+    }
+
+    #[test]
+    fn switching_days_keeps_the_outgoing_day_for_the_slide() {
+        let mut view = loaded(vec![task(1, "monday task", Some(today()))]);
+        assert!(view.previous.is_none());
+        // Open a task card and switch to the next day: the outgoing day keeps
+        // its data and open card for the slide while the new day starts clean.
+        view.update(Message::Expand(1));
+        assert!(view.editing.is_some());
+        let tomorrow = date(2026, 11, 19);
+        view.load(data_for(
+            tomorrow,
+            vec![task(2, "tuesday task", Some(tomorrow))],
+        ));
+        assert!(view.editing.is_none());
+        let prev = view.previous.as_ref().expect("outgoing day kept for slide");
+        assert_eq!(prev.data.day, today());
+        assert_eq!(prev.editing.as_ref().map(|f| f.id), Some(1));
+        let _ = view.view();
+    }
+
+    #[test]
+    fn escape_closes_planned_calendar_before_closing_form() {
+        let mut view = loaded(vec![task(1, "a", Some(today()))]);
+        view.update(Message::Expand(1));
+        view.update(Message::EditTitle("typed".into()));
+        view.update(Message::TogglePlannedCalendar);
+        assert!(view.editing.as_ref().unwrap().planned_calendar.is_some());
+        view.on_key(NavKey::Close);
+        let form = view.editing.as_ref().expect("the form stays open");
+        assert_eq!(form.planned_calendar, None);
+        assert_eq!(form.title, "typed");
+        view.on_key(NavKey::Close);
+        assert!(view.editing.is_none());
+    }
+
+    #[test]
+    fn switching_tasks_auto_saves_valid_edits_and_keeps_invalid_form_open() {
+        let a = planned(task(1, "alpha", None), today());
+        let b = planned(task(2, "beta", None), today());
+        let c = planned(task(3, "gamma", None), today());
+        let mut view = loaded(vec![a.clone(), b.clone(), c.clone()]);
+
+        // Valid edit on 1 -> clicking 2 saves 1 and opens 2.
+        view.update(Message::Expand(1));
+        view.update(Message::EditTitle("alpha edited".into()));
+        view.update(Message::SetRecurrence(Some(Recurrence::Daily)));
+        view.update(Message::TogglePrivate(true));
+        let Action::Update(saved) = view.update(Message::Expand(2)) else {
+            panic!("expected Action::Update when switching from modified task");
+        };
+        assert_eq!(saved.id, 1);
+        assert_eq!(saved.title, "alpha edited");
+        assert_eq!(saved.recurrence, Some(Recurrence::Daily));
+        assert!(saved.private);
+        assert_eq!(view.editing.as_ref().map(|f| f.id), Some(2));
+        assert_eq!(view.selected, Some(2));
+
+        // Unchanged form on 2 -> clicking 3 simply switches with Action::None.
+        assert_eq!(view.update(Message::Expand(3)), Action::None);
+        assert_eq!(view.editing.as_ref().map(|f| f.id), Some(3));
+
+        // Invalid edit (empty title) on 3 -> clicking 2 keeps 3 open with error.
+        view.update(Message::EditTitle("   ".into()));
+        assert_eq!(view.update(Message::Expand(2)), Action::None);
+        let form = view.editing.as_ref().expect("invalid form stays open");
+        assert_eq!(form.id, 3);
+        assert!(form.error.is_some());
+
+        // Fix title on 3, move selection to 2, press Enter (NavKey::Open) -> auto-saves 3 and opens 2.
+        view.update(Message::EditTitle("gamma edited".into()));
+        view.selected = Some(2);
+        let Action::Update(saved_gamma) = view.on_key(NavKey::Open) else {
+            panic!("expected Action::Update on NavKey::Open switch");
+        };
+        assert_eq!(saved_gamma.id, 3);
+        assert_eq!(saved_gamma.title, "gamma edited");
+        assert_eq!(view.editing.as_ref().map(|f| f.id), Some(2));
+
+        // Message::Close still discards unsaved edits.
+        view.update(Message::EditTitle("discard me".into()));
+        assert_eq!(view.update(Message::Close), Action::None);
+        assert!(view.editing.is_none());
+    }
+
+    #[test]
+    fn flush_notes_drains_left_days_and_active_edits() {
+        let (mon, tue, wed) = (today(), date(2026, 11, 17), date(2026, 11, 18));
+        let mut view = DayView::new();
+        view.load(data_for(mon, vec![]));
+        view.update(Message::EditDayNotes(rich_notes::Action::Insert(
+            "mon note  ".into(),
+        )));
+        view.load(data_for(tue, vec![]));
+        view.update(Message::EditDayNotes(rich_notes::Action::Insert(
+            "tue note\n".into(),
+        )));
+        view.load(data_for(wed, vec![]));
+        view.update(Message::EditDayNotes(rich_notes::Action::Insert(
+            "wed active  ".into(),
+        )));
+        assert!(view.notes_pending());
+
+        let flushed = view.flush_notes();
+        assert_eq!(
+            flushed,
+            vec![
+                (mon, "mon note".to_string()),
+                (tue, "tue note".to_string()),
+                (wed, "wed active".to_string()),
+            ]
+        );
+        assert!(!view.notes_pending());
+        assert!(view.flush_notes().is_empty());
+    }
+
+    #[test]
+    fn select_and_open_works_on_same_day_and_across_day_switch() {
+        let wed = date(2026, 11, 18);
+        let tasks = vec![
+            planned(task(1, "monday", None), today()),
+            planned(task(2, "wednesday", None), wed),
+            done_on(planned(task(3, "done wed", None), wed), wed),
+        ];
+        let mut view = loaded(tasks.clone());
+
+        // Same day: opens immediately.
+        view.select_and_open(1);
+        assert_eq!(view.selected, Some(1));
+        assert_eq!(view.editing.as_ref().map(|f| f.id), Some(1));
+
+        // Another day: queued until load() arrives for Wednesday.
+        view.select_and_open(2);
+        assert_eq!(view.pending_open, Some(2));
+        view.load(data_for(wed, tasks.clone()));
+        assert_eq!(view.pending_open, None);
+        assert_eq!(view.selected, Some(2));
+        assert_eq!(view.editing.as_ref().map(|f| f.id), Some(2));
+
+        // Done task on another day: expands Completed and opens its form.
+        view.load(data_for(today(), tasks.clone()));
+        view.show_done = false;
+        view.select_and_open(3);
+        view.load(data_for(wed, tasks));
+        assert!(view.show_done);
+        assert_eq!(view.selected, Some(3));
+        assert_eq!(view.editing.as_ref().map(|f| f.id), Some(3));
+    }
+
+    #[test]
+    fn view_renders_recurrence_and_private_badges_and_planned_popup() {
+        let mut t = planned(task(1, "Weekly review", Some(date(2026, 11, 20))), today());
+        t.recurrence = Some(Recurrence::Weekly);
+        t.private = true;
+        let mut view = loaded(vec![t]);
+        let _ = view.view();
+        view.update(Message::Expand(1));
+        view.update(Message::TogglePlannedCalendar);
+        let _ = view.view();
     }
 }

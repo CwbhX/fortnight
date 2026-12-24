@@ -31,6 +31,7 @@
 //! takes its marker away; `Tab` / `Shift+Tab` indent. The day's notes add
 //! a [`toolbar`] with the same commands.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use iced::font::Style as FontStyle;
@@ -249,23 +250,30 @@ pub enum Action {
     LinkCancel,
     /// The prompt's Remove: take the link away.
     LinkRemove,
+    /// Undo the last edit.
+    Undo,
+    /// Redo the last undone edit.
+    Redo,
 }
 
 impl Action {
     /// Whether the action can change the notes ([`Content::perform`] says
     /// whether it did).
     fn is_edit(&self) -> bool {
-        matches!(
-            self,
+        match self {
             Action::Insert(_)
-                | Action::Paste(_)
-                | Action::Enter
-                | Action::Backspace
-                | Action::Delete
-                | Action::Format(_)
-                | Action::LinkSubmit
-                | Action::LinkRemove
-        )
+            | Action::Paste(_)
+            | Action::Enter
+            | Action::Backspace
+            | Action::Delete
+            | Action::LinkSubmit
+            | Action::LinkRemove
+            | Action::Undo
+            | Action::Redo => true,
+            // Opening the link prompt changes nothing yet.
+            Action::Format(cmd) => *cmd != Command::Link,
+            _ => false,
+        }
     }
 
     /// Whether the action is the link prompt's own.
@@ -294,6 +302,26 @@ struct LinkPrompt {
     existing: bool,
 }
 
+/// How many undo (and redo) states are kept.
+const MAX_UNDO: usize = 100;
+
+/// A saved state of the notes for undo/redo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Snapshot {
+    blocks: Vec<Block>,
+    cursor: Pos,
+    anchor: Option<Pos>,
+}
+
+/// Which kind of consecutive single-character edit is currently being
+/// coalesced into a single undo step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditGroup {
+    Insert,
+    Backspace,
+    Delete,
+}
+
 /// The notes being edited: blocks of styled characters, the cursor and
 /// selection, and the style for what is typed next.
 #[derive(Debug, Clone)]
@@ -306,6 +334,10 @@ pub struct Content {
     pending: Option<Style>,
     link: Option<LinkPrompt>,
     focus: Option<Focus>,
+    undo: VecDeque<Snapshot>,
+    redo: VecDeque<Snapshot>,
+    /// What the last edit was, if the next one like it belongs to it.
+    edit_group: Option<EditGroup>,
     /// Which content this is, and a count bumped by every change of its
     /// blocks (for the editor's layout).
     id: u64,
@@ -334,9 +366,20 @@ impl Content {
             pending: None,
             link: None,
             focus: None,
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
+            edit_group: None,
             id: super::rich_editor::content_id(),
             version: 0,
         }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
     }
 
     pub fn id(&self) -> u64 {
@@ -431,17 +474,29 @@ impl Content {
             self.link = None;
         }
         if !action.is_edit() {
+            self.edit_group = None;
             self.apply(action);
             return false;
         }
-        let before = self.blocks.clone();
+        let before = self.snapshot();
+        let history = matches!(action, Action::Undo | Action::Redo);
+        let group = self.edit_group(&action);
+        // A letter more of the same word: one step with the ones before.
+        let continues = group.is_some() && group == self.edit_group && self.selection().is_none();
         self.apply(action);
         renumber(&mut self.blocks);
-        let changed = self.blocks != before;
+        let changed = self.blocks != before.blocks;
+        self.edit_group = group.filter(|_| changed);
         if changed {
             // The editor lays out again when this changes (only the lines
             // that changed).
             self.version += 1;
+            if !history {
+                if !continues {
+                    push_capped(&mut self.undo, before);
+                }
+                self.redo.clear();
+            }
         }
         changed
     }
@@ -510,6 +565,55 @@ impl Content {
                 self.link = None;
                 self.focus = Some(Focus::Editor);
             }
+            Action::Undo => {
+                if let Some(state) = self.undo.pop_back() {
+                    let now = self.snapshot();
+                    push_capped(&mut self.redo, now);
+                    self.restore(state);
+                }
+            }
+            Action::Redo => {
+                if let Some(state) = self.redo.pop_back() {
+                    let now = self.snapshot();
+                    push_capped(&mut self.undo, now);
+                    self.restore(state);
+                }
+            }
+        }
+    }
+
+    // ---- undo and redo
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            blocks: self.blocks.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+        }
+    }
+
+    fn restore(&mut self, state: Snapshot) {
+        self.blocks = state.blocks;
+        self.cursor = state.cursor;
+        self.anchor = state.anchor;
+        self.pending = None;
+    }
+
+    /// Which group `action` is in: typing or deleting one character of a
+    /// word at a time.
+    fn edit_group(&self, action: &Action) -> Option<EditGroup> {
+        let cells = &self.blocks[self.cursor.block].cells;
+        let col = self.cursor.col;
+        let deletes = |cell: Option<&Cell>| {
+            self.selection().is_none() && cell.is_some_and(|cell| !cell.c.is_whitespace())
+        };
+        match action {
+            Action::Insert(s) if is_single_word_char(s) => Some(EditGroup::Insert),
+            Action::Backspace if deletes(col.checked_sub(1).and_then(|i| cells.get(i))) => {
+                Some(EditGroup::Backspace)
+            }
+            Action::Delete if deletes(cells.get(col)) => Some(EditGroup::Delete),
+            _ => None,
         }
     }
 
@@ -918,6 +1022,19 @@ impl Content {
     }
 }
 
+fn push_capped(states: &mut VecDeque<Snapshot>, state: Snapshot) {
+    if states.len() >= MAX_UNDO {
+        states.pop_front();
+    }
+    states.push_back(state);
+}
+
+fn is_single_word_char(s: &str) -> bool {
+    let mut chars = s.chars();
+    matches!(chars.next(), Some(c) if !c.is_control() && !c.is_whitespace())
+        && chars.next().is_none()
+}
+
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '\''
 }
@@ -1099,7 +1216,7 @@ fn parse(markdown: &str) -> Vec<Block> {
 }
 
 /// A link in a line: Markdown's `[text](url)`, or a bare web address
-/// (`https://…`, `http://…`, `www.…`), whose text is its address.
+/// (`https://…`, `http://…`, `www.…`, `mailto:…`), whose text is its address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Link {
     /// Where the whole link ends, in bytes.
@@ -1110,7 +1227,7 @@ struct Link {
 }
 
 /// What a bare web address starts with.
-const ADDRESS_STARTS: [&str; 3] = ["https://", "http://", "www."];
+const ADDRESS_STARTS: [&str; 4] = ["https://", "http://", "www.", "mailto:"];
 
 /// How long the bare web address at the start of `chars` is; 0 if there is
 /// none. It ends before a space or `<`, and before trailing punctuation,
@@ -1156,7 +1273,7 @@ fn address_may_follow(prev: Option<char>) -> bool {
 /// The character escaped by the backslash that `s` starts with, if it does.
 fn escaped(s: &str) -> Option<char> {
     let next = s.strip_prefix('\\')?.chars().next()?;
-    next.is_ascii_punctuation().then_some(next)
+    (next.is_ascii_punctuation() || next == '•').then_some(next)
 }
 
 /// The link starting at byte `i` of `line`, if one does.
@@ -1195,7 +1312,8 @@ fn link_at(line: &str, i: usize) -> Option<Link> {
 }
 
 /// A `[text](url)` link starting at byte `i`: no `[` or `]` in the text
-/// unless escaped, no spaces in the URL, and its parentheses in pairs.
+/// unless escaped, no spaces in the URL, and its parentheses in pairs. Or
+/// `[text](<url>)`, with any but `>`.
 fn markdown_link(line: &str, i: usize) -> Option<Link> {
     let start = i + line[i..].strip_prefix('[').map(|_| 1)?;
     let mut close = start;
@@ -1208,6 +1326,16 @@ fn markdown_link(line: &str, i: usize) -> Option<Link> {
         };
     }
     let url_start = close + 1 + line[close + 1..].strip_prefix('(').map(|_| 1)?;
+    if let Some(rest) = line[url_start..].strip_prefix('<')
+        && let Some(len) = rest.find('>').filter(|&len| len > 0)
+        && rest[len..].starts_with(">)")
+    {
+        return Some(Link {
+            end: url_start + 1 + len + ">)".len(),
+            text: Some(start..close),
+            url: rest[..len].to_string(),
+        });
+    }
     let mut depth = 0;
     let len = line[url_start..].find(|c: char| {
         match c {
@@ -1229,14 +1357,19 @@ fn markdown_link(line: &str, i: usize) -> Option<Link> {
     })
 }
 
+/// Whether every parenthesis in `s` has its other half.
+fn parens_in_pairs(s: &str) -> bool {
+    let mut depth = 0;
+    s.chars().all(|c| {
+        depth += i32::from(c == '(') - i32::from(c == ')');
+        depth >= 0
+    }) && depth == 0
+}
+
 /// A typed address as [`markdown_link`] can read it back: its spaces, and
 /// its parentheses unless in pairs, as `%` codes.
 fn address(typed: &str) -> String {
-    let mut depth = 0;
-    let paired = typed.chars().all(|c| {
-        depth += i32::from(c == '(') - i32::from(c == ')');
-        depth >= 0
-    }) && depth == 0;
+    let paired = parens_in_pairs(typed);
     let mut out = String::new();
     for c in typed.chars() {
         match c {
@@ -1252,7 +1385,10 @@ fn address(typed: &str) -> String {
 /// Where a link's address takes you: a scheme is added to `www.…` and
 /// other addresses without one.
 pub fn href(url: &str) -> String {
-    if url.contains("://") || url.starts_with("mailto:") {
+    let mail = url
+        .get(.."mailto:".len())
+        .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"));
+    if mail || url.contains("://") {
         url.to_string()
     } else {
         format!("https://{url}")
@@ -1519,14 +1655,12 @@ fn write_line(b: &Block, code: bool) -> String {
     // A paragraph that would read as a list item keeps its text.
     match item(&text) {
         Some(it) if b.list == List::None => {
-            let (at, mark) = match it.list {
-                List::Number => (text.find(['.', ')']).unwrap_or(0), "\\"),
-                // A bullet can't be escaped: an empty tag goes before it.
-                List::Bullet => (it.indent, "<u></u>"),
-                _ => (it.indent, "\\"),
+            let at = match it.list {
+                List::Number => text.find(['.', ')']).unwrap_or(0),
+                _ => it.indent,
             };
             line.push_str(&text[..at]);
-            line.push_str(mark);
+            line.push('\\');
             line.push_str(&text[at..]);
         }
         _ => line.push_str(&text),
@@ -1686,9 +1820,15 @@ fn write_marked(cells: &[Cell], bold: Mark, italic: Mark) -> String {
         }
         if let Some(url) = &link {
             close_to(&mut out, &mut open, 0);
-            out.push_str("](");
+            // An address as earlier versions wrote it, in `<…>`, may have these.
+            let (open, close) = if url.contains(char::is_whitespace) || !parens_in_pairs(url) {
+                ("](<", ">)")
+            } else {
+                ("](", ")")
+            };
+            out.push_str(open);
             out.push_str(url);
-            out.push(')');
+            out.push_str(close);
         }
     }
     close_to(&mut out, &mut open, 0);
@@ -2556,5 +2696,308 @@ mod tests {
                 round_trip(&c.text());
             }
         }
+    }
+
+    #[test]
+    fn link_prompt_and_markdown_edge_cases() {
+        // Opening the link prompt is not a content edit.
+        assert!(!Action::Format(Command::Link).is_edit());
+        assert!(Action::Format(Command::Bold).is_edit());
+
+        // Editing the document clears an open link prompt instead of panicking
+        // on stale positions when submitted later.
+        let mut c = Content::with_text("first line\nsecond line");
+        c.perform(Action::MoveTo {
+            at: Pos::new(0, 6),
+            select: false,
+        });
+        c.perform(Action::MoveTo {
+            at: Pos::new(1, 3),
+            select: true,
+        });
+        c.perform(Action::Format(Command::Link));
+        assert!(c.link_prompt().is_some());
+        c.perform(Action::SelectAll);
+        c.perform(Action::Backspace);
+        assert!(c.link_prompt().is_none());
+        c.perform(Action::LinkSubmit);
+
+        // Case-insensitive mailto href and bare mailto round-trip.
+        assert_eq!(href("MAILTO:user@example.com"), "MAILTO:user@example.com");
+        round_trip("email mailto:user@example.com now");
+
+        // URLs with parentheses or spaces round-trip cleanly.
+        let mut c = Content::with_text("Rust");
+        c.perform(Action::SelectAll);
+        c.perform(Action::Format(Command::Link));
+        c.perform(Action::LinkInput(
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)".into(),
+        ));
+        c.perform(Action::LinkSubmit);
+        let md = c.text();
+        assert_eq!(
+            md,
+            "[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))"
+        );
+        assert_eq!(Content::with_text(&md).text(), md);
+        // As earlier versions wrote it.
+        round_trip("[a](<https://x.y/a b_(c>) z");
+        // Existing balanced-paren markdown links also parse.
+        let wiki = "[Rust](https://en.wikipedia.org/wiki/Rust_(programming_language))";
+        let parsed = Content::with_text(wiki);
+        assert_eq!(
+            parsed.blocks()[0].runs()[0].1.link.as_deref(),
+            Some("https://en.wikipedia.org/wiki/Rust_(programming_language)")
+        );
+
+        // Plain paragraphs starting with `• ` or leading space + `- ` escape cleanly.
+        round_trip("\\• not a bullet");
+        let mut c = Content::default();
+        c.perform(Action::Insert(" - foo".into()));
+        let md = c.text();
+        assert!(md.contains("\\- foo"), "{md:?}");
+        assert_eq!(Content::with_text(&md).blocks()[0].list, List::None);
+    }
+
+    fn type_chars(c: &mut Content, s: &str) {
+        for ch in s.chars() {
+            c.perform(Action::Insert(ch.to_string()));
+        }
+    }
+
+    #[test]
+    fn undo_redo_typing_and_coalescing() {
+        assert!(Action::Undo.is_edit());
+        assert!(Action::Redo.is_edit());
+
+        let mut c = Content::default();
+        assert!(!c.can_undo());
+        assert!(!c.can_redo());
+
+        // Consecutive single non-whitespace characters coalesce into one word step,
+        // while whitespace breaks groups.
+        type_chars(&mut c, "hello world");
+        assert_eq!(c.text(), "hello world");
+        assert!(c.can_undo());
+        assert!(!c.can_redo());
+
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "hello ");
+        assert_eq!(c.cursor(), Pos::new(0, 6));
+        assert!(c.can_redo());
+
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "hello");
+        assert_eq!(c.cursor(), Pos::new(0, 5));
+
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "");
+        assert_eq!(c.cursor(), Pos::new(0, 0));
+        assert!(!c.can_undo());
+
+        // Redo replays the exact steps forward.
+        c.perform(Action::Redo);
+        assert_eq!(c.text(), "hello");
+        assert_eq!(c.cursor(), Pos::new(0, 5));
+        c.perform(Action::Redo);
+        assert_eq!(c.text(), "hello ");
+        c.perform(Action::Redo);
+        assert_eq!(c.text(), "hello world");
+        assert_eq!(c.cursor(), Pos::new(0, 11));
+        assert!(!c.can_redo());
+
+        // Enter and Paste each break coalescing into their own undo steps.
+        c.perform(Action::Enter);
+        type_chars(&mut c, "line");
+        c.perform(Action::Paste("**two**".into()));
+        assert_eq!(c.text(), "hello world\nline**two**");
+
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "hello world\nline");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "hello world\n");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "hello world");
+    }
+
+    #[test]
+    fn undo_redo_deletions_coalesce_and_break_properly() {
+        let mut c = Content::with_text("hello world");
+        c.perform(Action::Move {
+            motion: Motion::DocEnd,
+            select: false,
+        });
+
+        // Consecutive non-whitespace backspaces coalesce into one step.
+        for _ in 0..5 {
+            c.perform(Action::Backspace);
+        }
+        assert_eq!(c.text(), "hello ");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "hello world");
+        assert_eq!(c.cursor(), Pos::new(0, 11));
+
+        // Switching from typing to backspace creates separate undo steps.
+        type_chars(&mut c, "!");
+        c.perform(Action::Backspace);
+        assert_eq!(c.text(), "hello world");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "hello world!");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "hello world");
+
+        // Consecutive forward-deletes coalesce; whitespace breaks the group.
+        c.perform(Action::Move {
+            motion: Motion::DocStart,
+            select: false,
+        });
+        for _ in 0..5 {
+            c.perform(Action::Delete);
+        }
+        assert_eq!(c.text(), " world");
+        c.perform(Action::Delete); // deletes space -> separate step
+        assert_eq!(c.text(), "world");
+
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), " world");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "hello world");
+
+        // Deleting a selection (e.g. Cut) is its own discrete undo step and restores selection.
+        c.perform(Action::SelectWord(Pos::new(0, 1)));
+        assert_eq!(c.selection(), Some((Pos::new(0, 0), Pos::new(0, 5))));
+        c.perform(Action::Delete);
+        assert_eq!(c.text(), " world");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "hello world");
+        assert_eq!(c.selection(), Some((Pos::new(0, 0), Pos::new(0, 5))));
+    }
+
+    #[test]
+    fn undo_redo_formatting_lists_indent_and_links() {
+        let mut c = Content::with_text("hello world");
+        c.perform(Action::SelectWord(Pos::new(0, 1)));
+        c.perform(Action::Format(Command::Bold));
+        assert_eq!(c.text(), "**hello** world");
+
+        c.perform(Action::Format(Command::Italic));
+        assert_eq!(c.text(), "***hello*** world");
+
+        c.perform(Action::Format(Command::Bullets));
+        assert_eq!(c.text(), "• ***hello*** world");
+
+        c.perform(Action::Format(Command::Indent));
+        assert_eq!(c.text(), "  • ***hello*** world");
+
+        // Add a link to "world".
+        c.perform(Action::MoveTo {
+            at: Pos::new(0, 8),
+            select: false,
+        });
+        c.perform(Action::Format(Command::Link));
+        c.perform(Action::LinkInput("https://example.com".into()));
+        c.perform(Action::LinkSubmit);
+        assert_eq!(c.text(), "  • ***hello*** [world](https://example.com)");
+
+        // Undo link, indent, bullets, italic, bold in reverse order.
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "  • ***hello*** world");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "• ***hello*** world");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "***hello*** world");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "**hello** world");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "hello world");
+
+        // Redo all the way back to the linked, indented bullet.
+        for _ in 0..5 {
+            c.perform(Action::Redo);
+        }
+        assert_eq!(c.text(), "  • ***hello*** [world](https://example.com)");
+
+        // Removing the link can also be undone.
+        c.perform(Action::MoveTo {
+            at: Pos::new(0, 8),
+            select: false,
+        });
+        c.perform(Action::Format(Command::Link));
+        c.perform(Action::LinkRemove);
+        assert_eq!(c.text(), "  • ***hello*** world");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "  • ***hello*** [world](https://example.com)");
+
+        // Toggling bold with no selection breaks the insert group without pushing a no-op snapshot.
+        let mut c = Content::default();
+        type_chars(&mut c, "ab");
+        c.perform(Action::Format(Command::Bold));
+        type_chars(&mut c, "cd");
+        assert_eq!(c.text(), "ab**cd**");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "ab");
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "");
+    }
+
+    #[test]
+    fn new_edit_clears_redo_stack() {
+        let mut c = Content::default();
+        type_chars(&mut c, "first");
+        c.perform(Action::Enter);
+        type_chars(&mut c, "second");
+        assert_eq!(c.text(), "first\nsecond");
+
+        c.perform(Action::Undo);
+        assert_eq!(c.text(), "first\n");
+        assert!(c.can_redo());
+
+        // Making a new edit discards redo history.
+        type_chars(&mut c, "other");
+        assert_eq!(c.text(), "first\nother");
+        assert!(!c.can_redo());
+
+        c.perform(Action::Redo);
+        assert_eq!(c.text(), "first\nother");
+    }
+
+    #[test]
+    fn undo_redo_on_empty_stacks_is_noop_and_partial_eq_ignores_history() {
+        let mut c = Content::with_text("initial");
+        assert!(!c.can_undo());
+        assert!(!c.can_redo());
+
+        c.perform(Action::Undo);
+        c.perform(Action::Redo);
+        assert_eq!(c.text(), "initial");
+        assert_eq!(c.cursor(), Pos::default());
+        assert!(!c.can_undo());
+        assert!(!c.can_redo());
+
+        // PartialEq compares blocks only, not undo/redo stacks.
+        let fresh = Content::with_text("initial");
+        type_chars(&mut c, "x");
+        c.perform(Action::Undo);
+        assert_eq!(c, fresh);
+        assert!(c.can_redo());
+        assert!(!fresh.can_redo());
+    }
+
+    #[test]
+    fn undo_stack_depth_is_capped() {
+        let mut c = Content::default();
+        for i in 0..(MAX_UNDO + 25) {
+            c.perform(Action::Insert(format!("{i}")));
+            c.perform(Action::Enter);
+        }
+        assert_eq!(c.undo.len(), MAX_UNDO);
+
+        let mut steps = 0;
+        while c.can_undo() {
+            c.perform(Action::Undo);
+            steps += 1;
+        }
+        assert_eq!(steps, MAX_UNDO);
+        assert_eq!(c.redo.len(), MAX_UNDO);
     }
 }

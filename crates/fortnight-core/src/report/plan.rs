@@ -28,13 +28,14 @@ pub(super) const LOOKAHEAD_DAYS: i64 = 14;
 /// an error.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanFacts {
-    /// `Settings::recommend_overdue`: overdue tasks may be recommended.
-    pub recommend_overdue: bool,
     pub today: Date,
     #[serde(deserialize_with = "static_weekday")]
     pub today_weekday: WeekdayName,
     pub week_start: Date,
     pub week_end: Date,
+    /// `Settings::recommend_overdue`: overdue tasks may be recommended.
+    #[serde(default)]
+    pub recommend_overdue: bool,
     /// Working days from today (inclusive) to the week's end, each with its
     /// capacity and the estimated load already planned on it.
     pub remaining_working_days: Vec<PlanDay>,
@@ -421,15 +422,15 @@ pub fn plan_is_empty(facts: &PlanFacts) -> bool {
 /// in Settings (`Settings::plan_prompt`); `DATA_RULE` and `PLAN_FORMAT` are
 /// always added, so a custom prompt can't break the reply format.
 pub const DEFAULT_PLAN_PROMPT: &str = "\
-You pick up to three tasks the user should do first today (`today`), most important first, from the tasks on today's list (`on_today_list`: planned for today, for an earlier day and carried over, or for no day) and the overdue tasks (`overdue`: due on an earlier day and still not done). Be direct and practical.
+You pick up to three tasks the user should do first today (`today`), most important first, from the tasks on today's list (`on_today_list`: planned for today, carried over from an earlier day, or with no planned day) and, when `recommend_overdue` is true, the overdue tasks (`overdue`: due on an earlier day and still not done). Be direct and practical.
 
 - Use only the facts provided. Do not invent tasks, deadlines or estimates.
 - Do no arithmetic: every date, day count and hour figure is already computed.
-- Weigh priority, deadlines and context together. Higher `priority` comes first (2 or more high, 1 medium, 0 low). An overdue task stays a candidate every day until it is done; the longer it is overdue, the more it should rise. Among tasks of the same priority, overdue tasks and the nearest deadlines come first.
+- Weigh priority, deadlines and context together. Higher `priority` comes first (2 or more high, 1 medium, 0 low). Among tasks of the same priority, the nearest deadlines (and, when `recommend_overdue` is true, the most overdue tasks) come first.
 - Use the notes, project and estimate for context: a task that unblocks others or that people are waiting on comes earlier.
-- Prefer what fits in today's `capacity_hours` (the first of `remaining_working_days`).
+- Prefer what fits in today's `capacity_hours` (the entry in `remaining_working_days` whose `date` equals `today`, if today is a working day).
 - Fewer than three, or none, is right when the rest are not worth doing first today: low priority with no deadline soon. Never pad the list.
-- Each reason is a few words, such as \"due Thursday\" or \"overdue 3 days\".";
+- Each reason is a few words, such as \"due Thursday\" or \"high priority\".";
 
 /// The reply format for recommended tasks, parsed by `parse_recommendations`.
 pub(super) const PLAN_FORMAT: &str = "\

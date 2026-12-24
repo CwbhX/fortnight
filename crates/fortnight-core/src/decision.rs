@@ -565,8 +565,8 @@ mod tests {
         }
     }
 
-    /// A real recommended-tasks request for Monday 16 Nov 2026, overdue
-    /// tasks included.
+    /// A real recommended-tasks request for Monday 16 Nov 2026, with
+    /// overdue tasks eligible (so tests can exercise overdue ranking).
     fn plan_request(tasks: &[Task]) -> ChatRequest {
         plan_request_with(tasks, true)
     }
@@ -1075,5 +1075,44 @@ mod tests {
                 .unwrap_err(),
             LlmError::ModelNotFound("nimble".into())
         );
+    }
+
+    #[tokio::test]
+    async fn overdue_tasks_are_excluded_when_recommend_overdue_is_off() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/systemone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "model": "nimble",
+                "answers": {
+                    "first": {
+                        "type": "choice",
+                        "choice": "t4",
+                        "probabilities": { "t4": 0.6, "t5": 0.4 }
+                    }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let tasks = [
+            task(1, "Late A", Some(date(2026, 11, 10))),
+            task(2, "Late B", Some(date(2026, 11, 11))),
+            task(3, "Late C", Some(date(2026, 11, 12))),
+            task(4, "Today A", Some(date(2026, 11, 16))),
+            task(5, "Today B", Some(date(2026, 11, 17))),
+        ];
+        let reply = client(&server)
+            .chat(plan_request_with(&tasks, false))
+            .await
+            .unwrap();
+        let rec = parse_recommendations(&reply.text).unwrap();
+        assert_eq!(rec.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [4, 5]);
+        let sent: Value = server.received_requests().await.unwrap()[0]
+            .body_json()
+            .unwrap();
+        let criteria = sent["questions"]["first"]["criteria"].as_object().unwrap();
+        assert_eq!(criteria.len(), 2, "{criteria:?}");
+        assert!(criteria.contains_key("t4") && criteria.contains_key("t5"));
     }
 }

@@ -156,14 +156,23 @@ pub fn host_name() -> String {
         .unwrap_or_else(|| "unknown".into())
 }
 
+/// A file to write a lock to beside the one at `path`. Unique per call, so
+/// two acquires in one process cannot collide.
+fn temp_file(path: &Path) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    path.with_file_name(format!(".fortnight.lock.{}.{n}.tmp", std::process::id()))
+}
+
+fn write_json(path: &Path, info: &LockInfo) -> std::io::Result<()> {
+    std::fs::write(path, serde_json::to_string_pretty(info)?)
+}
+
 /// Writes `info` beside the lock file at `path`, then renames it into place,
 /// so readers never see half a file.
 fn replace_file(path: &Path, info: &LockInfo) -> std::io::Result<()> {
-    // Unique per call, so two acquires in one process cannot collide.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".fortnight.lock.{}.{n}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(info)?)?;
+    let tmp = temp_file(path);
+    write_json(&tmp, info)?;
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
@@ -179,8 +188,13 @@ fn read_file(path: &Path) -> Option<LockInfo> {
 /// host name depending on the network, and for case. An "unknown" host (an
 /// unreadable lock file) is never the same machine.
 pub fn same_host(a: &str, b: &str) -> bool {
-    let base = |s: &str| s.trim().trim_end_matches(".local").to_ascii_lowercase();
-    a != "unknown" && base(a) == base(b)
+    let base = |s: &str| {
+        let s = s.trim().to_ascii_lowercase();
+        s.strip_suffix(".local").unwrap_or(&s).to_string()
+    };
+    let a = base(a);
+    let b = base(b);
+    a != "unknown" && a == b
 }
 
 /// Whether `lock` was written on a machine other than `host` (this one, from
@@ -211,7 +225,7 @@ fn process_running(pid: u32) -> bool {
             .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_or(true, |o| {
-                String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
+                !o.status.success() || String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())
             })
     }
     #[cfg(not(any(unix, windows)))]
@@ -230,9 +244,9 @@ fn process_running(pid: u32) -> bool {
 /// app was closed without running its clean-up (macOS's Cmd+Q ends the
 /// process without dropping the app state) or crashed.
 ///
-/// With no lock file, the lock is created with `create_new`, so of two
-/// instances starting together only one gets it that way and the other sees
-/// its lock and warns. Otherwise the existing file is read and replaced.
+/// With no lock file, the lock is linked into place, so of two instances
+/// starting together only one gets it that way and the other sees its lock
+/// and warns. Otherwise the existing file is read and replaced.
 pub fn acquire_lock(dir: &Path) -> Result<(DataLock, Option<LockInfo>), DataDirError> {
     let path = lock_path(dir);
     let now = jiff::Timestamp::now();
@@ -248,30 +262,23 @@ pub fn acquire_lock(dir: &Path) -> Result<(DataLock, Option<LockInfo>), DataDirE
         pid,
         since: now,
     };
-    // On `AlreadyExists`, read, report and replace it below. Any other error
-    // (a file system without exclusive create, say) takes the same path,
-    // which reports what it can and fails if the folder is not writable.
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)
-    {
-        use std::io::Write as _;
-        let written = serde_json::to_string_pretty(&fresh)
-            .map_err(std::io::Error::from)
-            .and_then(|json| file.write_all(json.as_bytes()))
-            .and_then(|()| file.sync_all());
-        if let Err(e) = written {
-            drop(file);
-            let _ = std::fs::remove_file(&path);
-            return Err(not_writable(e));
+    // Write the full JSON to a temp file and atomically link it as `path`
+    // (`hard_link` fails with `AlreadyExists` if `path` exists), so another
+    // instance racing us never observes a 0-byte lock file. If that fails
+    // (the lock exists, or a file system without links), read, report and
+    // replace it below, which fails if the folder is not writable.
+    let tmp = temp_file(&path);
+    if write_json(&tmp, &fresh).is_ok() {
+        let linked = std::fs::hard_link(&tmp, &path);
+        let _ = std::fs::remove_file(&tmp);
+        if linked.is_ok() {
+            let lock = DataLock {
+                path,
+                info: fresh,
+                replaced: None,
+            };
+            return Ok((lock, None));
         }
-        let lock = DataLock {
-            path,
-            info: fresh,
-            replaced: None,
-        };
-        return Ok((lock, None));
     }
 
     let previous = match path.try_exists() {
@@ -476,8 +483,13 @@ mod tests {
             "Clements-MacBook-Pro.local",
             "clements-macbook-pro"
         ));
+        assert!(same_host(
+            "Clements-MacBook-Pro.LOCAL",
+            "clements-macbook-pro"
+        ));
         assert!(!same_host("a.local", "b.local"));
         assert!(!same_host("unknown", "unknown"));
+        assert!(!same_host("Unknown", "UNKNOWN"));
     }
 
     #[cfg(unix)]

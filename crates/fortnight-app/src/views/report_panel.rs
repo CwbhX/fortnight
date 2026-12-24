@@ -20,7 +20,9 @@
 //! is done; only a first summary streams in live.
 
 use fortnight_core::domain::{Report, ReportId, ReportKind, ReportStatus, WeekRef};
-use iced::widget::{Column, button, markdown, mouse_area, row, text, tooltip};
+use iced::widget::{
+    Column, Row, button, column, markdown, mouse_area, row, text, text_editor, tooltip,
+};
 use iced::{Center, Element, Font, Padding, Theme, border, color};
 
 use crate::theme;
@@ -29,6 +31,16 @@ use crate::theme;
 pub enum Message {
     /// Retry after a failed update.
     Retry(ReportKind),
+    /// Regenerate the weekly summary now.
+    Regenerate,
+    /// Open the summary in the inline Markdown editor.
+    StartEdit,
+    /// An edit or cursor action in the summary editor.
+    EditAction(text_editor::Action),
+    /// Save the edited summary text.
+    SaveEdit,
+    /// Exit the summary editor without saving.
+    CancelEdit,
     DiscardEdit,
     Copy,
     /// The pointer left the copy icon: its tooltip says "Copy" again.
@@ -41,7 +53,7 @@ pub enum Message {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
     None,
-    /// Generate this kind of report for this week now (Retry).
+    /// Generate this kind of report for this week now (Retry / Regenerate).
     Generate(ReportKind, WeekRef),
     /// Save the user's edit of a report version; `None` discards it.
     SaveEdit(ReportId, Option<String>),
@@ -80,6 +92,10 @@ pub struct ReportPanel {
     /// newest ready version), parsed, and its source.
     body: markdown::Content,
     body_src: String,
+    /// Whether the summary body is currently being edited inline.
+    editing: bool,
+    /// Inline Markdown editor content while `editing` is true.
+    editor: text_editor::Content,
     /// How many times `body` was (re)parsed.
     #[cfg(test)]
     body_parses: u32,
@@ -106,8 +122,17 @@ impl ReportPanel {
         if self.data.as_ref() == Some(&data) {
             return;
         }
+        let week_changed = self.data.as_ref().is_some_and(|old| old.week != data.week);
         self.data = Some(data);
+        if week_changed {
+            self.editing = false;
+            self.copied = false;
+        }
         self.refresh();
+    }
+
+    pub fn is_editing(&self) -> bool {
+        self.editing
     }
 
     /// The summary shown: the newest ready version, kept while a new one
@@ -119,6 +144,9 @@ impl ReportPanel {
             .ready(ReportKind::Summary)
             .and_then(Report::text)
             .map(str::to_owned);
+        if ready.is_none() {
+            self.editing = false;
+        }
         let body_src = match self.slot(ReportKind::Summary) {
             Some(slot) => match (&slot.streaming, ready) {
                 (_, Some(ready)) => ready,
@@ -204,8 +232,48 @@ impl ReportPanel {
                 }
                 _ => Action::None,
             },
+            Message::Regenerate => match (&self.data, self.slot(ReportKind::Summary)) {
+                (Some(data), Some(slot))
+                    if slot.blocked.is_none() && slot.streaming.is_none() && !slot.empty =>
+                {
+                    self.editing = false;
+                    Action::Generate(ReportKind::Summary, data.week)
+                }
+                _ => Action::None,
+            },
+            Message::StartEdit => {
+                if let Some(text) = self.ready(ReportKind::Summary).and_then(Report::text) {
+                    self.editor = text_editor::Content::with_text(text);
+                    self.editing = true;
+                }
+                Action::None
+            }
+            Message::EditAction(action) => {
+                if self.editing {
+                    self.editor.perform(action);
+                }
+                Action::None
+            }
+            Message::SaveEdit => {
+                if !self.editing {
+                    return Action::None;
+                }
+                self.editing = false;
+                match self.ready(ReportKind::Summary) {
+                    Some(r) => Action::SaveEdit(r.id, Some(self.editor.text())),
+                    None => Action::None,
+                }
+            }
+            Message::CancelEdit => {
+                self.editing = false;
+                Action::None
+            }
             Message::DiscardEdit => match self.ready(ReportKind::Summary) {
-                Some(r) if r.edited_md.is_some() => Action::SaveEdit(r.id, None),
+                Some(r) if r.edited_md.is_some() => {
+                    let id = r.id;
+                    self.editing = false;
+                    Action::SaveEdit(id, None)
+                }
                 _ => Action::None,
             },
             Message::Copy => match self
@@ -227,25 +295,45 @@ impl ReportPanel {
         }
     }
 
-    /// What sits beside the Work summary heading: the copy icon (with a
-    /// tooltip) and, for an edited summary, Discard edit. `None` without a
-    /// ready summary.
+    /// What sits beside the Work summary heading: Copy, Edit, and Refresh
+    /// icons, plus Discard edit when an edited summary is shown.
     pub fn summary_tools(&self) -> Option<Element<'_, Message>> {
-        let ready = self.ready(ReportKind::Summary)?;
-        ready.text()?;
-        let (icon, tip) = if self.copied {
-            (theme::Icon::Check, "Copied")
-        } else {
-            (theme::Icon::Copy, "Copy as Markdown")
+        let slot = self.slot(ReportKind::Summary)?;
+        let ready = self.ready(ReportKind::Summary);
+        let has_ready_text = ready.and_then(Report::text).is_some();
+        let can_regen = slot.streaming.is_none() && slot.blocked.is_none() && !slot.empty;
+        if !has_ready_text && !can_regen {
+            return None;
+        }
+        let icon_btn = |icon: theme::Icon, msg: Message, tip: &'static str| {
+            let btn = button(theme::icon(icon).width(16).height(16))
+                .padding(theme::ICON_PADDING)
+                .style(theme::icon_button)
+                .on_press(msg);
+            tooltip(btn, theme::tip(tip), tooltip::Position::Bottom)
         };
-        let copy = button(theme::icon(icon).width(16).height(16))
-            .padding(theme::ICON_PADDING)
-            .style(theme::icon_button)
-            .on_press(Message::Copy);
-        let copy = mouse_area(tooltip(copy, theme::tip(tip), tooltip::Position::Bottom))
-            .on_exit(Message::CopyHoverEnd);
-        let mut tools = row![copy].spacing(theme::SPACING / 2.0).align_y(Center);
-        if ready.edited_md.is_some() {
+        let mut tools = Row::new().spacing(2).align_y(Center);
+        if has_ready_text {
+            let (icon, tip) = if self.copied {
+                (theme::Icon::Check, "Copied")
+            } else {
+                (theme::Icon::Copy, "Copy as Markdown")
+            };
+            let copy =
+                mouse_area(icon_btn(icon, Message::Copy, tip)).on_exit(Message::CopyHoverEnd);
+            tools = tools.push(copy);
+        }
+        if has_ready_text && slot.streaming.is_none() && !self.editing {
+            tools = tools.push(icon_btn(theme::Icon::Edit, Message::StartEdit, "Edit"));
+        }
+        if can_regen && !self.editing {
+            tools = tools.push(icon_btn(
+                theme::Icon::Refresh,
+                Message::Regenerate,
+                "Regenerate",
+            ));
+        }
+        if ready.is_some_and(|r| r.edited_md.is_some()) && !self.editing {
             tools = tools.push(
                 button(text("Discard edit").size(theme::TEXT_SMALL))
                     .padding([2, 8])
@@ -256,13 +344,34 @@ impl ReportPanel {
         Some(tools.into())
     }
 
-    /// The Work summary's body. Empty when there is no summary to show
-    /// (`refresh` leaves `body_src` empty without a summary slot).
+    /// The Work summary's body: the inline Markdown editor while editing, or
+    /// the AI summary.
     pub fn summary_view(&self) -> Element<'_, Message> {
-        if self.body_src.is_empty() {
-            return Column::new().into();
+        if self.editing {
+            let editor = text_editor(&self.editor)
+                .on_action(Message::EditAction)
+                .height(260)
+                .padding(10)
+                .size(theme::TEXT_BODY)
+                .style(theme::editor);
+            let actions = row![
+                button(text("Save").size(theme::TEXT_SMALL))
+                    .padding([6, 14])
+                    .style(theme::primary_button)
+                    .on_press(Message::SaveEdit),
+                button(text("Cancel").size(theme::TEXT_SMALL))
+                    .padding([6, 12])
+                    .style(theme::text_button)
+                    .on_press(Message::CancelEdit),
+            ]
+            .spacing(theme::SPACING / 2.0)
+            .align_y(Center);
+            return column![editor, actions].spacing(theme::SPACING).into();
         }
-        md(&self.body, theme::TEXT_BODY)
+        if !self.body_src.is_empty() {
+            return md(&self.body, theme::TEXT_BODY);
+        }
+        Column::new().into()
     }
 
     /// The status line for `kind` as an element (with Retry when offered).
@@ -501,5 +610,51 @@ mod tests {
         let _ = p.summary_view();
         let _ = p.summary_tools();
         let _ = p.status_view(ReportKind::Summary);
+    }
+
+    #[test]
+    fn regenerate_and_inline_edit() {
+        let mut p = ReportPanel::new();
+        let s = slot(
+            ReportKind::Summary,
+            vec![report(7, ReportKind::Summary, "Original summary")],
+        );
+        p.load(data(vec![s]));
+
+        // Regenerate emits Generate when not streaming/blocked/empty.
+        assert_eq!(
+            p.update(Message::Regenerate),
+            Action::Generate(ReportKind::Summary, week())
+        );
+
+        // Inline edit flow: StartEdit -> EditAction -> SaveEdit.
+        assert_eq!(p.update(Message::StartEdit), Action::None);
+        assert!(p.is_editing());
+        let _ = p.summary_view();
+        p.update(Message::EditAction(text_editor::Action::Move(
+            text_editor::Motion::DocumentEnd,
+        )));
+        p.update(Message::EditAction(text_editor::Action::Edit(
+            text_editor::Edit::Insert('!'),
+        )));
+        assert_eq!(
+            p.update(Message::SaveEdit),
+            Action::SaveEdit(7, Some("Original summary!".into()))
+        );
+        assert!(!p.is_editing());
+
+        // CancelEdit exits without saving.
+        p.update(Message::StartEdit);
+        assert!(p.is_editing());
+        assert_eq!(p.update(Message::CancelEdit), Action::None);
+        assert!(!p.is_editing());
+
+        // Blocked with no ready summary hides tools and ignores Regenerate.
+        let mut blocked = slot(ReportKind::Summary, vec![]);
+        blocked.blocked = Some("the API key is locked.".into());
+        p.load(data(vec![blocked]));
+        assert!(p.summary_tools().is_none());
+        assert_eq!(p.update(Message::Regenerate), Action::None);
+        let _ = p.summary_view();
     }
 }

@@ -708,11 +708,19 @@ mod tests {
 
     #[test]
     fn recommendations_can_list_with_the_main_key() {
-        let mut v = loaded(KeyState::Locked);
+        let mut v = SettingsView::new();
+        let mut d = data(Settings::default(), KeyState::Locked);
+        d.key_hosts.main = Some("api.openai.com".into());
+        v.load(d);
+        v.update(Message::Provider(Which::Main, Provider::OpenAi));
         v.update(Message::Separate(true));
         v.update(Message::Provider(Which::Decision, Provider::OpenAi));
         assert!(v.can_list_models(Which::Decision));
+        // A different host cannot borrow the main key.
+        v.update(Message::Provider(Which::Decision, Provider::Anthropic));
+        assert_eq!(v.models_state(Which::Decision), ModelsState::NeedsKey);
         let mut v = loaded(KeyState::NoKey);
+        v.update(Message::Provider(Which::Main, Provider::OpenAi));
         v.update(Message::Separate(true));
         v.update(Message::Provider(Which::Decision, Provider::OpenAi));
         assert_eq!(v.models_state(Which::Decision), ModelsState::NeedsKey);

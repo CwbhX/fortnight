@@ -416,6 +416,7 @@ mod tests {
         assert_eq!(r.model.as_deref(), Some("reported"));
         assert_eq!(r.endpoint_host.as_deref(), Some("localhost:11434"));
         assert_eq!(r.prompt_version, PROMPT_VERSION);
+        assert_eq!(r.prompt_version, 11);
         assert_eq!(r.error, None);
         assert_eq!(r.digest_json, digest);
     }

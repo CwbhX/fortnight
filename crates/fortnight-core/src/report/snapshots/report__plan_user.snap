@@ -6,11 +6,11 @@ Pick up to three tasks I should do first today, Wednesday 2026-11-18. This week 
 
 <facts>
 {
-  "recommend_overdue": false,
   "today": "2026-11-18",
   "today_weekday": "Wednesday",
   "week_start": "2026-11-16",
   "week_end": "2026-11-22",
+  "recommend_overdue": false,
   "remaining_working_days": [
     {
       "date": "2026-11-18",
