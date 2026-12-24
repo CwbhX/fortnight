@@ -1226,7 +1226,7 @@ mod tests {
         assert_eq!(line.done_fraction, 0.0);
         assert_eq!(
             line.figures,
-            "0m of 8h estimated · 4 without a time: 2h each"
+            "0m of 8h estimated · 4 without an estimate: 2h each"
         );
 
         // Two 2h tasks and two without a time: 25% each; one of each done.
@@ -1257,7 +1257,7 @@ mod tests {
         assert_eq!(line.fraction, 1.0);
         assert_eq!(line.done_fraction, 0.0);
         assert_eq!(line.over_by, Some(60));
-        assert!(line.figures.contains("1 without a time: no time left"));
+        assert!(line.figures.contains("1 without an estimate: no time left"));
         assert!(line.figures.ends_with("over by 1h"));
 
         // No tasks: an empty bar.
@@ -1282,7 +1282,7 @@ mod tests {
         assert!(weekend.spec.weekend);
         assert_eq!(
             weekend.load.figures,
-            "0m of 7h estimated · 1 without a time: 7h each"
+            "0m of 7h estimated · 1 without an estimate: 7h each"
         );
         assert_eq!(weekend.open_day, sat);
         assert_eq!(

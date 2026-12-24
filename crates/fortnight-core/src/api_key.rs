@@ -112,7 +112,7 @@ pub enum SavedKey {
 pub enum KeyProblem {
     #[error("The API key is locked. Unlock it first.")]
     Locked,
-    #[error("The saved API key isn't for this address{}. Save a key for it.", for_host(.0))]
+    #[error("The saved API key isn't for this URL{}. Save a key for it.", for_host(.0))]
     OtherHost(Option<String>),
 }
 
@@ -260,7 +260,7 @@ mod tests {
         assert!(!has_key(&l, &[&there]));
         assert_eq!(
             other.to_string(),
-            "The saved API key isn't for this address (it is for api.deepseek.com). \
+            "The saved API key isn't for this URL (it is for api.deepseek.com). \
              Save a key for it."
         );
         // The first that fits decides; an old file's host may fit.

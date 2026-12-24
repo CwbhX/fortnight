@@ -188,8 +188,8 @@ fn key_files(
     {
         let sent_to = host_of(&llm.base_url).unwrap_or_else(|| llm.base_url.clone());
         return Err(CliError::failure(format!(
-            "the saved API key is for {}, not {sent_to}. Give this endpoint's key in \
-             FORTNIGHT_LLM_API_KEY, or use --keyless if it needs none.",
+            "the saved API key is for {}, not {sent_to}. Pass this endpoint's key in \
+             FORTNIGHT_LLM_API_KEY, or use --keyless if it does not need a key.",
             host.as_deref().unwrap_or("another endpoint"),
         )));
     }

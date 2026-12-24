@@ -167,7 +167,7 @@ impl Ready {
                 Ok(()) => None,
                 Err(KeyProblem::Locked) => Some("the API key is locked.".into()),
                 Err(KeyProblem::OtherHost(_)) => {
-                    Some("the saved API key isn't for the address in Settings.".into())
+                    Some("the saved API key isn't for the URL in Settings.".into())
                 }
             }
         }
@@ -328,8 +328,8 @@ impl Ready {
             // Only the check against the other key can say this.
             Err(VaultError::WrongPassword) => {
                 self.key_message = Some(
-                    "That isn't the password of your other saved key. Use the same \
-                     one: it unlocks both."
+                    "That doesn't match the password for your other saved key. Both keys \
+                     use the same password."
                         .into(),
                 )
             }

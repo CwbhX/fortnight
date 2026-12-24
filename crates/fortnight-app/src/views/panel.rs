@@ -114,7 +114,7 @@ pub fn load_line(load: &ColumnLoad) -> LoadLine {
         } else {
             "no time left".to_string()
         };
-        figures.push(format!("{} without a time: {each}", load.untimed));
+        figures.push(format!("{} without an estimate: {each}", load.untimed));
     }
     if load.done_minutes > 0.0 {
         figures.push(format!(

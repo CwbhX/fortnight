@@ -379,7 +379,7 @@ pub fn parse_date_arg(s: &str, today: Date) -> CliResult<Date> {
         }
     }
     Err(CliError::usage(format!(
-        "'{s}' is not a date. Use YYYY-MM-DD, today, tomorrow, a weekday, +3d, or e.g. 'nov 20'."
+        "'{s}' is not a date. Use YYYY-MM-DD, today, tomorrow, a weekday, +3d, or 'nov 20'."
     )))
 }
 

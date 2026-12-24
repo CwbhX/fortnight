@@ -27,8 +27,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Add a task. Understands dates (fri, tomorrow, nov 20, +3d), due:<date>,
-    /// every:<freq>, #project, ~2h estimates and ! priority.
+    /// Add a task. Supports dates (fri, tomorrow, nov 20, +3d), due:<date>,
+    /// every:<period>, #project, ~2h estimates and ! priority.
     Add {
         #[arg(required = true, num_args = 1.., value_name = "WORDS")]
         words: Vec<String>,
@@ -46,7 +46,7 @@ pub enum Command {
         #[arg(long)]
         undo: bool,
     },
-    /// Delete tasks (soft-delete to dropped, or permanently with --forever).
+    /// Delete tasks (marks them as dropped, or removes them permanently with --forever).
     Delete {
         #[arg(required = true, num_args = 1.., value_name = "ID")]
         ids: Vec<TaskId>,
@@ -56,8 +56,8 @@ pub enum Command {
     },
     /// Edit fields on an existing task.
     Edit(EditArgs),
-    /// Add a note for today (the Today tab's Notes), or with --task a log
-    /// line on that task.
+    /// Add a note for today (shown in Today's Notes), or add a log line to a
+    /// task with --task.
     Log {
         /// Log the line on this task instead.
         #[arg(long, value_name = "ID")]
@@ -70,7 +70,7 @@ pub enum Command {
     Summary(ReportArgs),
     /// Recommend the tasks to do first today.
     Plan(PlanArgs),
-    /// Generate whatever reports are due, then exit.
+    /// Generate all due reports, then exit.
     RunDue(LlmArgs),
     /// Export all tasks, history and reports.
     Export(ExportArgs),
@@ -81,9 +81,9 @@ pub struct ListArgs {
     /// Include done and dropped tasks.
     #[arg(long)]
     pub all: bool,
-    /// Only the Today list (tasks planned for today, carried over from
-    /// earlier days, or with no planned day) and overdue tasks. With --all,
-    /// also today's closed tasks.
+    /// Show only today's tasks (planned for today, carried over, or with no
+    /// planned day) and overdue tasks. With --all, also include today's closed
+    /// tasks.
     #[arg(long, conflicts_with = "week")]
     pub today: bool,
     /// Only overdue tasks and tasks for this week.
@@ -120,7 +120,7 @@ pub struct EditArgs {
     /// Clear the planned day.
     #[arg(long, conflicts_with = "planned")]
     pub clear_planned: bool,
-    /// Set the effort estimate (e.g. 30m, 2h, 1h30m, 1.5h).
+    /// Set the time estimate (e.g. 30m, 2h, 1h30m, 1.5h).
     #[arg(
         long,
         value_name = "EST",
@@ -128,7 +128,7 @@ pub struct EditArgs {
         value_parser = parse_estimate_arg
     )]
     pub estimate: Option<u32>,
-    /// Clear the effort estimate.
+    /// Clear the time estimate.
     #[arg(long, conflicts_with = "estimate")]
     pub clear_estimate: bool,
     /// Set priority (0..=3).
@@ -140,15 +140,15 @@ pub struct EditArgs {
     /// Mark the task not private.
     #[arg(long, conflicts_with = "private")]
     pub no_private: bool,
-    /// Set repeat cadence (daily, weekdays, weekly, monthly).
+    /// Set how often the task repeats (daily, weekdays, weekly, monthly).
     #[arg(
         long,
-        value_name = "CADENCE",
+        value_name = "PERIOD",
         conflicts_with = "clear_repeat",
         value_parser = parse_recurrence_arg
     )]
     pub repeat: Option<Recurrence>,
-    /// Clear the repeat cadence.
+    /// Clear the repeat schedule.
     #[arg(long, conflicts_with = "repeat")]
     pub clear_repeat: bool,
 }
@@ -158,8 +158,7 @@ pub struct ReportArgs {
     /// `this`, `last`, or any date in the week (YYYY-MM-DD).
     #[arg(long, value_name = "WEEK")]
     pub week: Option<String>,
-    /// Print the deterministic facts as Markdown instead; never calls the
-    /// LLM.
+    /// Print the facts as Markdown instead of calling the LLM.
     #[arg(long)]
     pub facts: bool,
     #[command(flatten)]
@@ -168,8 +167,7 @@ pub struct ReportArgs {
 
 #[derive(Debug, Args)]
 pub struct PlanArgs {
-    /// Print the deterministic facts as Markdown instead; never calls the
-    /// LLM.
+    /// Print the facts as Markdown instead of calling the LLM.
     #[arg(long)]
     pub facts: bool,
     #[command(flatten)]
@@ -187,8 +185,8 @@ pub struct LlmArgs {
     pub base_url: Option<String>,
     #[arg(long)]
     pub model: Option<String>,
-    /// The endpoint needs no API key: send none. Overriding the base URL
-    /// otherwise assumes it needs one.
+    /// Send no API key. Without this flag, overriding the base URL assumes
+    /// a key is needed.
     #[arg(long)]
     pub keyless: bool,
     /// Read the key-file password from one line of standard input instead
@@ -239,7 +237,7 @@ fn parse_priority_arg(s: &str) -> Result<Priority, String> {
 
 fn parse_recurrence_arg(s: &str) -> Result<Recurrence, String> {
     Recurrence::parse(s).ok_or_else(|| {
-        format!("unknown repeat cadence '{s}'. Use daily, weekdays, weekly or monthly.")
+        format!("unknown repeat value '{s}'. Use daily, weekdays, weekly or monthly.")
     })
 }
 

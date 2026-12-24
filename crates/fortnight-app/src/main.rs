@@ -461,10 +461,7 @@ impl Ready {
                     )),
                 )
             }
-            Err(e) => (
-                None,
-                Some(format!("Could not take the data folder lock: {e}")),
-            ),
+            Err(e) => (None, Some(format!("Could not lock the data folder: {e}"))),
         };
         Ok(Ready {
             store,

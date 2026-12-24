@@ -73,7 +73,7 @@ pub enum LlmError {
     Truncated,
     #[error("HTTP {status}: {body}")]
     Http { status: u16, body: String },
-    #[error("malformed response: {0}")]
+    #[error("invalid response: {0}")]
     Malformed(String),
 }
 

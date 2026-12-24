@@ -597,7 +597,7 @@ fn open_link(url: &str) -> Result<(), String> {
                 .is_some_and(|s| s.eq_ignore_ascii_case(p))
     });
     if !allowed {
-        return Err(format!("Only web and mail links open from notes: {url}"));
+        return Err(format!("Notes can only open web and email links: {url}"));
     }
     #[cfg(target_os = "macos")]
     let mut cmd = std::process::Command::new("open");

@@ -1869,7 +1869,7 @@ pub fn link_prompt<'a, M: Clone + 'a>(
     on: impl Fn(Action) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
     let (url, existing) = content.link_prompt()?;
-    let input = text_input("Paste or type a link, then Enter", url)
+    let input = text_input("Paste or type a link, then press Enter", url)
         .id(id)
         .on_input({
             let on = on.clone();

@@ -1,11 +1,11 @@
-//! A scroll area that keeps the caret of the notes editor inside it in view.
+//! Keeps the notes editor's text cursor (caret) visible inside a scrollable page.
 //!
-//! The notes editor grows with its text, so it's the page around it that
-//! scrolls, and iced has no way for a widget to scroll what it is in. The
-//! editor says that its caret moved ([`CaretMoved`], through
-//! `Widget::operate`), and [`follow_caret`], around the scrollable, scrolls
-//! just far enough to show it. This happens before the frame is drawn, and
-//! only when the caret moves, so the page can still be scrolled away from it.
+//! The notes editor grows with its text, so the outer page scrolls instead of
+//! the editor itself. Because iced widgets cannot scroll their parent
+//! scrollable directly, the editor flags [`CaretMoved`] via `Widget::operate`,
+//! and [`follow_caret`] wraps the scrollable to scroll just far enough to keep
+//! the caret in view. This runs before each frame is drawn and only when the
+//! caret moves, so the user can still scroll away manually.
 
 use iced::advanced::widget::operation::{Operation, Scrollable, scrollable::AbsoluteOffset};
 use iced::advanced::widget::{Id, Tree, tree};
@@ -13,15 +13,15 @@ use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, r
 use iced::{Element, Event, Length, Rectangle, Size, Vector, window};
 use std::any::Any;
 
-/// The space kept above and below the caret.
+/// Minimum space kept above and below the caret.
 const MARGIN: f32 = 24.0;
 
-/// Given to `Operation::custom` with the caret's bounds; `true` if it moved
-/// since it was last followed.
+/// Passed to `Operation::custom` along with the caret's bounds. Set to `true`
+/// when the caret has moved since the last scroll adjustment.
 #[derive(Debug, Default)]
 pub struct CaretMoved(pub bool);
 
-/// Scrolls `content`, a scrollable, to the caret inside it when that moves.
+/// Wraps a scrollable `content` and scrolls it to keep a moving caret in view.
 pub fn follow_caret<'a, M, T, R>(content: impl Into<Element<'a, M, T, R>>) -> Follow<'a, M, T, R> {
     Follow {
         content: content.into(),
@@ -35,15 +35,15 @@ pub struct Follow<'a, M, T, R> {
 }
 
 impl<M, T, R> Follow<'_, M, T, R> {
-    /// Leaves this much of the height for what comes after it in a column,
-    /// which would otherwise get none when the content is tall.
+    /// Reserves `height` pixels at the bottom for sibling widgets below this
+    /// one in a column, so tall content does not push them out.
     pub fn leave_below(mut self, height: f32) -> Self {
         self.below = height;
         self
     }
 }
 
-/// Finds the scrollable's view and the caret, if it moved.
+/// Finds the scrollable's visible area and the caret's bounds (if the caret moved).
 #[derive(Default)]
 struct Find {
     view: Option<Rectangle>,
@@ -76,7 +76,7 @@ impl Operation for Find {
 }
 
 impl Find {
-    /// How far to scroll down (or up, below 0) to show the caret.
+    /// Vertical scroll offset needed to bring the caret into view (negative scrolls up).
     fn distance(&self) -> Option<f32> {
         let (view, caret) = (self.view?, self.caret?);
         let above = caret.y - MARGIN - view.y;
@@ -84,7 +84,7 @@ impl Find {
         if above < 0.0 {
             Some(above)
         } else if below > 0.0 {
-            // In a very low view, the top of the caret comes first.
+            // If the view is too short for both margins, keep the top of the caret visible.
             Some(below.min(above))
         } else {
             None
@@ -92,11 +92,11 @@ impl Find {
     }
 }
 
-/// Scrolls the first scrollable by a distance.
+/// Scrolls the first scrollable widget vertically by the given offset.
 struct ScrollBy(Option<f32>);
 
 impl Operation for ScrollBy {
-    // The scrollable comes first: there is no need to look inside it.
+    // Stop at the outer scrollable; no need to visit its children.
     fn traverse(&mut self, _operate: &mut dyn FnMut(&mut dyn Operation)) {}
 
     fn scrollable(
@@ -113,7 +113,7 @@ impl Operation for ScrollBy {
     }
 }
 
-// It keeps no state, and passes its content's off as its own.
+// Stateless wrapper: delegates all widget state and tree structure to `self.content`.
 impl<M, T, R: renderer::Renderer> Widget<M, T, R> for Follow<'_, M, T, R> {
     fn tag(&self) -> tree::Tag {
         self.content.as_widget().tag()
@@ -164,7 +164,7 @@ impl<M, T, R: renderer::Renderer> Widget<M, T, R> for Follow<'_, M, T, R> {
             content.operate(tree, layout, renderer, &mut find);
             if let Some(distance) = find.distance() {
                 content.operate(tree, layout, renderer, &mut ScrollBy(Some(distance)));
-                // Once more, to put an input method's window in place too.
+                // Request one more redraw so the input method window moves to the new caret position.
                 shell.request_redraw();
             }
         }

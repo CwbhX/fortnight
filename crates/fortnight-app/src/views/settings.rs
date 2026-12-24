@@ -557,8 +557,10 @@ impl SettingsView {
                     return Action::None;
                 }
                 if host_of(&self.form.endpoint(which).base_url).is_none() {
-                    self.key_error =
-                        Some("Enter the endpoint's URL first: the key is only for it.".into());
+                    self.key_error = Some(
+                        "Enter the endpoint URL first. Each key is saved for that host only."
+                            .into(),
+                    );
                     return Action::None;
                 }
                 self.key_error = None;

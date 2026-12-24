@@ -5,9 +5,9 @@
 
 # Fortnight
 
-A local-first desktop task manager that helps plan your day and writes your weekly summary.
+A desktop task manager that helps you plan your day and writes your weekly summary.
 
-Built in Rust around a single portable SQLite folder, Fortnight works with local [Ollama](https://ollama.com) models as well as OpenAI-compatible and Anthropic endpoints. Your tasks stay on your machine, private items stay out of prompts, and the app works offline whenever you don't need a model.
+Fortnight is written in Rust and stores all data in one portable SQLite folder on your machine. It works with local [Ollama](https://ollama.com) models, OpenAI-compatible endpoints, and Anthropic. Private tasks are never sent to a model, and the app works offline when you don't need AI.
 
 *Built and tested on macOS; also builds on Windows and Linux.*
 
@@ -27,23 +27,23 @@ Built in Rust around a single portable SQLite folder, Fortnight works with local
     <td width="50%">
       <picture>
         <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/month-dark.png">
-        <img src="assets/screenshots/month.png" alt="Month tab: November as a calendar with done shares per day and weekly summary dots">
+        <img src="assets/screenshots/month.png" alt="Month tab: November as a calendar with daily completion percentages and weekly summary dots">
       </picture>
     </td>
   </tr>
   <tr>
-    <td><strong>Today</strong>: ranked focus list, quick add, overdue tasks, and daily notes.</td>
-    <td><strong>Month</strong>: calendar overview with daily completion rates and weekly summary markers.</td>
+    <td><strong>Today</strong>: recommended tasks, quick add, overdue tasks, and daily notes.</td>
+    <td><strong>Month</strong>: calendar with daily completion rates and weekly summary markers.</td>
   </tr>
 </table>
 
 ## Highlights
 
-- **Today, Week, and Month views.** Work through today's list and rich daily notes, balance your week with per-day capacity bars and drag-and-drop scheduling, or zoom out to a monthly calendar.
-- **Daily focus list.** Fortnight ranks up to three tasks to tackle first based on priority, deadlines, and your schedule, refreshing automatically as things change.
-- **Weekly summaries from real history.** Because every task change and daily note is logged locally, your weekly recap covers what actually shipped, slipped, or went overdue, ready to edit inline or copy as Markdown.
-- **Local-first and private.** Everything lives in one portable `fortnight-data/` folder. API keys are encrypted on disk with Argon2id + XChaCha20-Poly1305 (or skipped altogether for local Ollama), and private tasks never touch an LLM.
-- **Keyboard-driven with a companion CLI.** Natural quick-add syntax, instant search (`/` or `Cmd/Ctrl+F`), single-key navigation, full undo/redo, and a headless CLI sharing the same live database.
+- **Today, Week, and Month views.** Manage today's tasks and formatted daily notes, plan your week with daily load bars and drag-and-drop, or view the month on a calendar.
+- **Recommended tasks.** Fortnight picks up to three tasks to do first based on priority, deadlines, and your schedule, and updates the list when tasks change.
+- **Weekly summaries from your history.** Every task change and daily note is logged locally, so your weekly summary covers what you finished, moved, or missed. You can edit it in place or copy it as Markdown.
+- **Local and private.** All data is stored in one portable `fortnight-data/` folder. API keys are encrypted on disk with Argon2id + XChaCha20-Poly1305 (not needed for local Ollama), and private tasks are never sent to a model.
+- **Keyboard shortcuts and CLI.** Quick-add syntax, search (`/` or `Cmd/Ctrl+F`), single-key navigation, undo and redo, and a CLI that uses the same database.
 
 ## Quick add & search
 
@@ -59,10 +59,10 @@ Write Q4 report wed due:fri #work ~2h ! every:weekly
 | `due:<date>` | Deadline | `due:fri`, `due:+5d`, `due:2026-11-20` |
 | `#name` | Project | `#work` |
 | `~time` | Time estimate | `~30m`, `~2h`, `~1h30m` |
-| `!`, `!!`, `!!!` | Priority (`!` is highest) | `!` |
-| `every:<cadence>` | Recurrence on completion | `every:daily`, `every:weekdays`, `every:weekly`, `every:monthly` |
+| `!`, `!!`, `!!!` | Priority: `!` is medium, `!!` or `!!!` is high | `!` |
+| `every:<period>` | Repeat when completed | `every:daily`, `every:weekdays`, `every:weekly`, `every:monthly` |
 
-Tasks also support subtasks, notes, a private flag, and live priority suggestions as you type. Hit `/` or `Cmd/Ctrl+F` to search across tasks and daily notes or filter by `#project`.
+Tasks also support subtasks, notes, a private flag, and priority suggestions as you type. Press `/` or `Cmd/Ctrl+F` to search tasks and daily notes, or filter by `#project`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/search-dark.png">
@@ -114,15 +114,15 @@ cargo xtask bundle --universal    # Apple Silicon + Intel (requires both rustup 
 
 Open **Settings** (`Cmd/Ctrl+,`) to pick an endpoint:
 
-- **Ollama (local, zero setup):** Running Ollama on `localhost:11434` (or `OLLAMA_HOST`) is detected automatically, with no API key or password needed. Ollama 0.35+ decision models (`/v1/systemone`) are also supported for recommendations and priority suggestions.
-- **OpenAI-compatible & Anthropic:** Enter your URL and API key, then set a password to encrypt the key on disk. Use the lock icon in the top bar anytime to unlock or wipe keys from memory.
-- **Separate recommendations model:** Optionally assign a faster or local model specifically for Today's focus list under **Recommendations**.
+- **Ollama (local, no setup):** Fortnight detects a running Ollama server on `localhost:11434` (or `OLLAMA_HOST`) automatically, with no API key or password needed. Ollama 0.35+ decision models (`/v1/systemone`) are also supported for recommendations and priority suggestions.
+- **OpenAI-compatible & Anthropic:** Enter your URL and API key, then set a password to encrypt the key on disk. Use the lock icon in the top bar to unlock keys or clear them from memory.
+- **Separate recommendations model:** You can pick a faster or local model for Today's recommended tasks under **Recommendations**.
 
-Settings also covers themes, accent colors, working days and daily hours (for Week load bars), custom prompts, and one-click Markdown/JSON export.
+Settings also lets you set the theme, accent color, working days, daily hours (for Week load bars), and custom prompts, and export your data as Markdown or JSON.
 
 ## Data & privacy
 
-All app state stays in one `fortnight-data/` folder next to the binary or `.app` bundle (override with `--data-dir <path>` or `FORTNIGHT_DATA_DIR`):
+All app data is stored in one `fortnight-data/` folder next to the binary or `.app` bundle (override with `--data-dir <path>` or `FORTNIGHT_DATA_DIR`):
 
 ```text
 fortnight-data/
@@ -132,9 +132,9 @@ fortnight-data/
 └── fortnight.lock      # Active-instance lock for the desktop app
 ```
 
-Moving or backing up Fortnight is just copying that folder. If you place it in iCloud or Dropbox, keep the desktop app open on only one machine at a time. API keys are sealed with XChaCha20-Poly1305 (keyed via Argon2id) and sent only over HTTPS or to localhost; if you forget your password, clear and re-enter them in Settings.
+To move or back up Fortnight, copy that folder. If you place it in iCloud or Dropbox, keep the desktop app open on only one machine at a time. API keys are encrypted with XChaCha20-Poly1305 (the encryption key is made from your password with Argon2id) and sent only over HTTPS or to localhost; if you forget your password, remove and re-enter them in Settings.
 
-Each key belongs to the host you saved it for and is sent nowhere else: enter the URL first, then the key, and save a new key if you change the URL to another host. A key saved by an older version is tied to the endpoint in Settings the next time you unlock it; older versions can't open the key file after that.
+Each key belongs to the host you saved it for and is never sent to another host. Enter the URL first, then save the key; if you change the URL to another host, save a new key. A key saved by an older version is tied to the endpoint in Settings the next time you unlock it; older versions can't open the key file after that.
 
 ## CLI
 
@@ -153,7 +153,7 @@ fortnight-cli run-due
 fortnight-cli export [--format md|json] [--out <path>]
 ```
 
-Pass `--data-dir <path>` anywhere to target another folder (handy alongside `Fortnight.app`). For `summary`, `plan`, and `run-due`, `--facts` prints what would be sent without calling a model, and endpoint settings can be overridden via flags (`--protocol`, `--base-url`, `--model`, `--keyless`, `--password-stdin`) or environment variables. The saved key is not used when these name another host; give that one's key in `FORTNIGHT_LLM_API_KEY`. `run-due` makes a summary again if its tasks have changed since, but never replaces one you edited.
+Pass `--data-dir <path>` anywhere to use another folder (useful alongside `Fortnight.app`). For `summary` and `plan`, `--facts` prints what would be sent without calling a model. For these and `run-due`, you can override endpoint settings with flags (`--protocol`, `--base-url`, `--model`, `--keyless`, `--password-stdin`) or environment variables. The saved key is not used when these point to another host; pass that host's key in `FORTNIGHT_LLM_API_KEY`. `run-due` regenerates a summary if its tasks have changed, but never replaces one you edited.
 
 <details>
 <summary>Environment variables</summary>

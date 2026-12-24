@@ -465,7 +465,7 @@ mod tests {
         let r = report_row(plan_prepared(), reply("Do the dishes first."), "m", None);
         assert_eq!(r.status, ReportStatus::Failed);
         assert_eq!(r.content_md, None);
-        assert!(r.error.unwrap().contains("malformed"));
+        assert!(r.error.unwrap().contains("invalid response"));
 
         let ok = r#"{"tasks":[{"id":1,"reason":"due today"}]}"#;
         let r = report_row(plan_prepared(), reply(ok), "m", None);
