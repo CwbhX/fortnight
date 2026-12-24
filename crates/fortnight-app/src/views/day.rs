@@ -83,6 +83,7 @@ use std::time::{Duration, Instant};
 
 use fortnight_core::domain::{NewTask, Priority, Task, TaskId, TaskStatus};
 use fortnight_core::notes::subtask_counts;
+use fortnight_core::order;
 use fortnight_core::parse;
 use fortnight_core::report::ColumnLoad;
 use iced::widget::{
@@ -394,8 +395,7 @@ fn section_of(task: &Task, day: Date, today: Date, tz: &TimeZone) -> Option<Sect
         if task.is_overdue(today) {
             return Some(Section::Overdue);
         }
-        // With no planned day it is on today's list too.
-        if task.on_today_list(today) || task.day().is_none() {
+        if task.on_today_list(today) {
             return Some(Section::Day);
         }
     }
@@ -835,10 +835,7 @@ impl DayView {
             }
             Message::SubmitQuickAdd => {
                 match parse::quick_add_task(&self.quick_add, data.today, Some(data.day)) {
-                    Some(new) => {
-                        self.quick_add.clear();
-                        Action::Add(new)
-                    }
+                    Some(new) => Action::Add(new),
                     None => Action::None,
                 }
             }
@@ -866,16 +863,11 @@ impl DayView {
                     return Action::None;
                 };
                 match form.apply(task) {
-                    Ok(updated) => {
-                        self.editing = None;
-                        self.selected = None;
-                        self.hovered = None;
-                        if &updated == task {
-                            Action::None
-                        } else {
-                            Action::Update(updated)
-                        }
+                    Ok(updated) if &updated == task => {
+                        self.saved();
+                        Action::None
                     }
+                    Ok(updated) => Action::Update(updated),
                     Err(e) => {
                         form.error = Some(e);
                         Action::None
@@ -909,6 +901,19 @@ impl DayView {
             // Form edits with no form open.
             _ => Action::None,
         }
+    }
+
+    /// The task of the open form was stored (`Action::Update`): closes it.
+    /// Until then it stays open, so a failed write loses nothing typed.
+    pub fn saved(&mut self) {
+        self.editing = None;
+        self.selected = None;
+        self.hovered = None;
+    }
+
+    /// The typed task was stored (`Action::Add`): empties the input.
+    pub fn added(&mut self) {
+        self.quick_add.clear();
     }
 
     fn task(&self, id: TaskId) -> Option<&Task> {
@@ -1663,28 +1668,21 @@ fn drop_line<'a>(show: bool) -> Element<'a, Message> {
         .into()
 }
 
-/// The new positions after moving `dragged` to `spot` in `order` (the
-/// Tasks section as shown): 1, 2, 3, … top to bottom, only for the tasks
-/// whose position changes. `None` if `dragged` isn't in the list, it is
-/// let go on itself or before a card not in the list, or nothing moves.
+/// The positions to write (`order::place`) to move `dragged` to `spot` in
+/// `order` (the Tasks section as shown). `None` if `dragged` isn't in the
+/// list, it is let go on itself or before a card not in the list, or
+/// nothing moves.
 fn reorder(order: &[&Task], dragged: TaskId, spot: Spot) -> Option<Vec<(TaskId, f64)>> {
-    let moving = order.iter().find(|t| t.id == dragged)?;
-    let mut ids: Vec<&Task> = order.iter().copied().filter(|t| t.id != dragged).collect();
+    let from = order.iter().position(|t| t.id == dragged)?;
+    let others: Vec<&Task> = order.iter().copied().filter(|t| t.id != dragged).collect();
     let at = match spot {
         // Let go on itself: nothing moves.
         Spot::Before(id) if id == dragged => return None,
         // A card that is no longer in the list: no place to land.
-        Spot::Before(id) => ids.iter().position(|t| t.id == id)?,
-        Spot::End => ids.len(),
+        Spot::Before(id) => others.iter().position(|t| t.id == id)?,
+        Spot::End => others.len(),
     };
-    ids.insert(at, moving);
-    let changes: Vec<(TaskId, f64)> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (t.id, (i + 1) as f64))
-        .filter(|(id, pos)| order.iter().any(|t| t.id == *id && t.position != *pos))
-        .collect();
-    (!changes.is_empty()).then_some(changes)
+    (at != from).then(|| order::place(order[from], &others, at))
 }
 
 /// A small round number in the accent colour: a recommended task's rank.
@@ -1907,21 +1905,16 @@ mod tests {
     }
 
     #[test]
-    fn reorder_renumbers_the_section_top_to_bottom() {
+    fn reorder_moves_only_the_dragged_task() {
         let a = planned(task(1, "a", None), today());
         let b = planned(task(2, "b", None), today());
         let c = planned(task(3, "c", None), today());
         let order = [&a, &b, &c];
-        // c before a: c a b → positions 1 2 3, all three change.
-        assert_eq!(
-            reorder(&order, 3, Spot::Before(1)),
-            Some(vec![(3, 1.0), (1, 2.0), (2, 3.0)])
-        );
-        // a to the end: b c a; only what moves is written.
-        assert_eq!(
-            reorder(&order, 1, Spot::End),
-            Some(vec![(2, 1.0), (3, 2.0), (1, 3.0)])
-        );
+        // Positions are the ids. The others keep theirs, which also place
+        // them among the tasks of other days and sections.
+        assert_eq!(reorder(&order, 3, Spot::Before(1)), Some(vec![(3, 0.0)]));
+        assert_eq!(reorder(&order, 3, Spot::Before(2)), Some(vec![(3, 1.5)]));
+        assert_eq!(reorder(&order, 1, Spot::End), Some(vec![(1, 4.0)]));
         // Dropped where it was: nothing to do.
         assert_eq!(reorder(&order, 2, Spot::Before(3)), None);
         assert_eq!(reorder(&order, 9, Spot::End), None);
@@ -1951,7 +1944,7 @@ mod tests {
         let _ = view.view();
         assert_eq!(
             view.update(Message::EndDrag),
-            Action::Reorder(vec![(2, 1.0), (1, 2.0)])
+            Action::Reorder(vec![(2, 0.0)])
         );
         assert_eq!(view.update(Message::EndDrag), Action::None);
 
@@ -2268,6 +2261,10 @@ mod tests {
         let Action::Update(updated) = view.update(Message::Save) else {
             panic!("expected Update");
         };
+        // Open until it is stored, so a failed write loses nothing typed.
+        assert!(view.editing.is_some());
+        view.saved();
+        assert!(view.editing.is_none());
         assert_eq!(
             updated,
             Task {
@@ -2318,6 +2315,9 @@ mod tests {
         };
         assert_eq!(new.title, "Call Sam");
         assert_eq!(new.planned_for, Some(date(2026, 11, 18)));
+        // Kept until it is stored, so a failed write loses nothing.
+        assert!(!view.quick_add.is_empty());
+        view.added();
         assert!(view.quick_add.is_empty());
         assert_eq!(view.update(Message::SubmitQuickAdd), Action::None);
     }

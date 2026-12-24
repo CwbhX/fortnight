@@ -23,7 +23,7 @@ if (-not (Test-Path -LiteralPath $Binary)) {
 $allowed = @(
     'kernel32.dll', 'kernelbase.dll', 'ntdll.dll', 'user32.dll', 'gdi32.dll',
     'advapi32.dll', 'shell32.dll', 'ole32.dll', 'oleaut32.dll', 'combase.dll',
-    'ws2_32.dll', 'mswsock.dll', 'bcrypt.dll', 'ncrypt.dll', 'crypt32.dll',
+    'ws2_32.dll', 'mswsock.dll', 'bcrypt.dll', 'bcryptprimitives.dll', 'ncrypt.dll', 'crypt32.dll',
     'secur32.dll', 'userenv.dll', 'dwmapi.dll', 'shcore.dll', 'comdlg32.dll',
     'comctl32.dll', 'imm32.dll', 'winmm.dll', 'uxtheme.dll', 'version.dll',
     'setupapi.dll', 'cfgmgr32.dll', 'propsys.dll', 'rpcrt4.dll', 'iphlpapi.dll',
@@ -56,7 +56,10 @@ if ($deps.Count -eq 0) {
 $bad = @()
 foreach ($d in $deps) {
     $name = $d.ToLowerInvariant()
-    # Anything not on the allow-list fails, including the C runtime DLLs.
+    # Windows' own API sets (forwarders to kernel32 and the like); not the
+    # api-ms-win-crt-* ones, which are the C runtime.
+    if ($name -match '^api-ms-win-core-[a-z0-9-]+\.dll$') { continue }
+    # Anything else not on the allow-list fails, including the C runtime DLLs.
     if ($allowed -notcontains $name) { $bad += $d }
 }
 

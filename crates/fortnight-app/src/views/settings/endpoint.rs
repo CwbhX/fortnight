@@ -1,6 +1,7 @@
 //! The Model and Recommendations blocks: provider, endpoint, the model
 //! list and its choices, the first-run Ollama prefill and the endpoint grid.
 
+use fortnight_core::api_key;
 use fortnight_core::domain::{LlmSettings, Protocol};
 use fortnight_core::ollama::{self, DEFAULT_BASE_URL as OLLAMA_BASE_URL, ModelKind, OllamaModel};
 use fortnight_core::secure;
@@ -86,19 +87,29 @@ pub(super) struct Endpoint {
     pub(super) provider: Provider,
     pub(super) base_url: String,
     pub(super) model: String,
-    /// An Ollama decision model (`Protocol::OllamaDecision`), only ever in
-    /// the Recommendations block.
+    /// The model is an Ollama decision model (`Protocol::OllamaDecision`),
+    /// only ever in the Recommendations block. Only counts while the
+    /// provider is Ollama; kept meanwhile for switching back to it.
     pub(super) decision: bool,
+    /// `LlmSettings::keyless`. Follows the provider once that or the URL is
+    /// edited; until then it stays as saved.
+    keyless: bool,
 }
 
 impl Endpoint {
-    /// Keyless endpoints, and older settings on Ollama's port, show as
-    /// Ollama.
+    /// Keyless endpoints, and older settings on Ollama's port on this
+    /// machine, show as Ollama.
     pub(super) fn from_llm(llm: &LlmSettings) -> Self {
         let provider = match llm.protocol {
             Protocol::Anthropic => Provider::Anthropic,
             Protocol::OllamaDecision => Provider::Ollama,
-            Protocol::OpenAi if llm.keyless || llm.base_url.contains(":11434") => Provider::Ollama,
+            Protocol::OpenAi
+                if llm.keyless
+                    || (llm.base_url.contains(":11434")
+                        && secure::is_local_endpoint(&llm.base_url)) =>
+            {
+                Provider::Ollama
+            }
             Protocol::OpenAi => Provider::OpenAi,
         };
         Endpoint {
@@ -106,6 +117,7 @@ impl Endpoint {
             base_url: llm.base_url.clone(),
             model: llm.model.clone(),
             decision: llm.protocol == Protocol::OllamaDecision,
+            keyless: llm.keyless,
         }
     }
 
@@ -118,8 +130,13 @@ impl Endpoint {
             },
             base_url: self.base_url.trim().to_string(),
             model: self.model.trim().to_string(),
-            keyless: self.provider == Provider::Ollama,
+            keyless: self.keyless,
         }
+    }
+
+    pub(super) fn set_url(&mut self, url: String) {
+        self.base_url = url;
+        self.keyless = self.provider == Provider::Ollama;
     }
 
     /// Switches provider; an empty URL or another provider's default URL
@@ -133,9 +150,7 @@ impl Endpoint {
         {
             self.base_url = provider.default_url();
         }
-        if provider != Provider::Ollama {
-            self.decision = false;
-        }
+        self.keyless = provider == Provider::Ollama;
         self.provider = provider;
     }
 }
@@ -207,17 +222,17 @@ impl SettingsView {
         !self.form.endpoint(which).base_url.trim().is_empty() && !self.needs_key(which)
     }
 
-    /// The block's endpoint takes a saved key and there is none it could
-    /// use. The recommendations block may borrow the main key
-    /// (`fallback::decision_config`).
+    /// The block's endpoint takes a saved key and there is none for its
+    /// host. The recommendations block may use the main one
+    /// (`api_key::decision_config`).
     fn needs_key(&self, which: Which) -> bool {
-        let none = match which {
-            Which::Main => self.key_state == KeyState::NoKey,
-            Which::Decision => {
-                self.decision_key_state == KeyState::NoKey && self.key_state == KeyState::NoKey
-            }
+        let llm = self.form.endpoint(which).llm();
+        let main = self.saved_key(Which::Main);
+        let has_key = match which {
+            Which::Main => api_key::has_key(&llm, &[&main]),
+            Which::Decision => api_key::has_key(&llm, &[&self.saved_key(which), &main]),
         };
-        none && secure::needs_saved_key(&self.form.endpoint(which).llm())
+        !has_key && secure::needs_saved_key(&llm)
     }
 
     /// The models this block can pick from: its last fetch, or the local
@@ -329,7 +344,8 @@ impl SettingsView {
             field_row("Model", model),
         ]
         .spacing(theme::SPACING);
-        if f.provider != Provider::Ollama {
+        // A saved key can always be removed, used here or not.
+        if f.provider != Provider::Ollama || self.key_state_of(which) != KeyState::NoKey {
             grid = grid.push(field_row("API key", self.key_controls(which)));
         }
         grid.push(field_row("", test_row)).into()
@@ -365,7 +381,7 @@ impl SettingsView {
                 0,
                 ModelChoice(OllamaModel {
                     name: current.to_string(),
-                    kind: if f.decision {
+                    kind: if f.decision && f.provider == Provider::Ollama {
                         ModelKind::Decision
                     } else {
                         ModelKind::Chat
@@ -553,6 +569,54 @@ mod tests {
     }
 
     #[test]
+    fn switching_provider_and_back_keeps_the_decision_model() {
+        let s = Settings {
+            decision_llm: LlmSettings {
+                protocol: Protocol::OllamaDecision,
+                base_url: ollama::local_base_url(),
+                model: "nimble".into(),
+                keyless: true,
+            },
+            ..Settings::default()
+        };
+        let mut v = SettingsView::new();
+        v.load(data(s.clone(), KeyState::NoKey));
+        v.update(Message::Provider(Which::Decision, Provider::OpenAi));
+        assert_eq!(v.form.decision.llm().protocol, Protocol::OpenAi);
+        v.update(Message::Provider(Which::Decision, Provider::Ollama));
+        assert_eq!(v.form.decision.llm(), s.decision_llm);
+        assert!(!v.is_dirty());
+    }
+
+    #[test]
+    fn only_editing_the_endpoint_changes_whether_it_takes_a_key() {
+        let saved = |url: &str| {
+            let mut s = Settings::default();
+            s.llm.base_url = url.into();
+            s.llm.model = "m".into();
+            s
+        };
+        for (url, provider) in [
+            ("http://localhost:11434/v1", Provider::Ollama),
+            ("https://gateway.example:11434/v1", Provider::OpenAi),
+        ] {
+            let mut v = SettingsView::new();
+            v.load(data(saved(url), KeyState::NoKey));
+            assert_eq!(v.form.main.provider, provider);
+            v.update(Message::DueOnAddedDay(true));
+            let Action::Save(s) = v.update(Message::Save) else {
+                panic!("expected Save");
+            };
+            assert_eq!(s.llm, saved(url).llm, "untouched, so saved as it was");
+        }
+        // Moving the Ollama it shows to another machine: no key there.
+        let mut v = SettingsView::new();
+        v.load(data(saved("http://localhost:11434/v1"), KeyState::NoKey));
+        v.update(Message::BaseUrl(Which::Main, "http://box:11434/v1".into()));
+        assert!(v.form.main.llm().keyless);
+    }
+
+    #[test]
     fn test_emits_current_fields() {
         let mut v = loaded(KeyState::NoKey);
         assert!(matches!(v.update(Message::Test(Which::Main)), Action::None));
@@ -594,7 +658,12 @@ mod tests {
             Action::None
         ));
         assert_eq!(v.models_state(Which::Main), ModelsState::NeedsKey);
-        v.load(data(Settings::default(), KeyState::Unlocked));
+        let unlocked = || {
+            let mut d = data(Settings::default(), KeyState::Unlocked);
+            d.key_hosts.main = Some("api.anthropic.com".into());
+            d
+        };
+        v.load(unlocked());
         assert_eq!(v.models_state(Which::Main), ModelsState::Hidden);
         let Action::ListModels(llm, Which::Main) =
             v.update(Message::Provider(Which::Main, Provider::Anthropic))
@@ -604,7 +673,7 @@ mod tests {
         assert_eq!(llm.protocol, Protocol::Anthropic);
         assert_eq!(llm.base_url, "https://api.anthropic.com");
         // A fetch in flight shows as busy and doesn't stop another.
-        let mut d = data(Settings::default(), KeyState::Unlocked);
+        let mut d = unlocked();
         d.models.main.loading = true;
         v.load(d);
         assert_eq!(v.models_state(Which::Main), ModelsState::Busy);

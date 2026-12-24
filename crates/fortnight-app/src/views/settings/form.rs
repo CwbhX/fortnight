@@ -395,11 +395,7 @@ mod tests {
         let Action::Save(s) = v.update(Message::Save) else {
             panic!("expected Save");
         };
-        // Saved as Ollama: the same endpoint, now marked keyless.
-        assert_eq!(s.llm.base_url, round1.llm.base_url);
-        assert_eq!(s.llm.model, round1.llm.model);
-        assert_eq!(s.llm.protocol, round1.llm.protocol);
-        assert!(s.llm.keyless);
+        assert_eq!(s.llm, round1.llm, "untouched");
         assert_eq!(s.schedule, round1.schedule);
         assert_eq!(s.focus_minutes_per_day, DEFAULT_FOCUS_MINUTES + 30);
         assert_eq!(s.summary_instructions, "Short.");

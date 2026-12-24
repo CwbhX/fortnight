@@ -217,11 +217,7 @@ impl Ready {
         let (client, host) = self.keys.client_for(&self.settings.llm)?;
         let decision = &self.settings.decision_llm;
         let decision = (kind == ReportKind::Plan && decision.is_configured())
-            .then(|| {
-                self.keys
-                    .decision_client_for(decision, &self.settings.llm)
-                    .ok()
-            })
+            .then(|| self.keys.decision_client_for(decision).ok())
             .flatten()
             .map(|(client, host)| Endpoint { client, host });
         Ok(PlanRoute::new(Endpoint { client, host }, decision))

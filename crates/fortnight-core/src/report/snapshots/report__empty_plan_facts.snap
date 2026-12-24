@@ -3,6 +3,7 @@ source: crates/fortnight-core/src/report/plan.rs
 expression: plan
 ---
 {
+  "recommend_overdue": false,
   "today": "2026-11-18",
   "today_weekday": "Wednesday",
   "week_start": "2026-11-16",

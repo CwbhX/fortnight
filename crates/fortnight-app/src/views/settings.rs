@@ -56,6 +56,7 @@
 //! selectable data-folder text (iced 0.14 has no selectable text widget),
 //! and a confirmation before closing with unsaved changes.
 
+use fortnight_core::api_key::{ApiKey, host_of};
 use fortnight_core::domain::{Accent, AppIcon, Appearance, LlmSettings, Settings, TodayWidth};
 use fortnight_core::ollama::{ModelKind, OllamaModel};
 use fortnight_core::parse::parse_hours;
@@ -202,20 +203,21 @@ pub enum Action {
     /// Close the overlay (the close button).
     Close,
     /// Fetch the endpoint's model list using these endpoint fields and the
-    /// current key (for `Which::Decision`, the key only if it is on the main
-    /// endpoint's host). The result arrives as `SettingsData::models`.
+    /// saved key for its host, if there is one. The result arrives as
+    /// `SettingsData::models`.
     ListModels(LlmSettings, Which),
     /// Save these settings (endpoint, schedule, capacity, prompts,
     /// appearance).
     Save(Settings),
-    /// Send a test request using these endpoint fields and the current key
-    /// (same rule as `ListModels`).
+    /// Send a test request using these endpoint fields (same key rule as
+    /// `ListModels`).
     Test(LlmSettings, Which),
     /// Encrypt and store a new API key (replacing any existing one): the
     /// main key, or the decision model's own. If the other key exists,
     /// `password` must unlock it too: one password for both.
     SetKey {
-        api_key: SecretString,
+        /// For the host its block names.
+        api_key: ApiKey,
         password: SecretString,
         which: Which,
     },
@@ -237,6 +239,9 @@ pub struct SettingsData {
     /// The decision model's own key (`vault::decision_key_path`). It locks
     /// and unlocks together with the main key.
     pub decision_key_state: KeyState,
+    /// The host each key was saved for, if known: it is sent nowhere else
+    /// (`api_key`).
+    pub key_hosts: PerBlock<Option<String>>,
     /// Result of the last Test: `Ok(model reply)` or `Err(message)`.
     pub test_result: Option<Result<String, String>>,
     pub testing: bool,
@@ -326,6 +331,7 @@ pub struct SettingsView {
     secrets: Secrets,
     key_mode: KeyMode,
     decision_key_state: KeyState,
+    key_hosts: PerBlock<Option<String>>,
     /// The key that `key_mode`, the password pop-up and `key_message`
     /// belong to.
     key_target: Which,
@@ -371,6 +377,7 @@ impl Default for SettingsView {
             secrets: Secrets::default(),
             key_mode: KeyMode::Idle,
             decision_key_state: KeyState::NoKey,
+            key_hosts: PerBlock::default(),
             key_target: Which::Main,
             key_error: None,
             models: PerBlock::default(),
@@ -410,6 +417,7 @@ impl SettingsView {
             // Closes the password pop-up too, so nothing typed survives.
             self.close_key_form();
         }
+        self.key_hosts = data.key_hosts;
         self.data_dir = data.data_dir;
         self.test_result = data.test_result;
         self.testing = data.testing;
@@ -435,7 +443,7 @@ impl SettingsView {
                 }
             }
             Message::BaseUrl(w, s) => {
-                form.endpoint_mut(w).base_url = s.clone();
+                form.endpoint_mut(w).set_url(s.clone());
                 return Action::Later(Message::UrlSettled(w, s));
             }
             Message::UrlSettled(w, s) => {
@@ -530,6 +538,11 @@ impl SettingsView {
                 }
                 if self.typed_key(which).trim().is_empty() {
                     self.key_error = Some("Enter the API key.".into());
+                    return Action::None;
+                }
+                if host_of(&self.form.endpoint(which).base_url).is_none() {
+                    self.key_error =
+                        Some("Enter the endpoint's URL first: the key is only for it.".into());
                     return Action::None;
                 }
                 self.key_error = None;
@@ -668,6 +681,9 @@ impl SettingsView {
         let mut body = column![overdue, toggle].spacing(theme::SPACING);
         if self.decision_on {
             body = body.push(self.endpoint_grid(Which::Decision));
+        } else if self.key_state_of(Which::Decision) != KeyState::NoKey {
+            // Its key outlives it: still here to be removed.
+            body = body.push(field_row("API key", self.key_controls(Which::Decision)));
         }
         section("Recommendations", body)
     }
@@ -1030,6 +1046,7 @@ mod test_util {
             data_dir: PathBuf::from("/tmp/fortnight-data"),
             key_state,
             decision_key_state: KeyState::NoKey,
+            key_hosts: PerBlock::default(),
             test_result: None,
             testing: false,
             key_message: None,

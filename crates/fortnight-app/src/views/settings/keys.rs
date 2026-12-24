@@ -1,6 +1,7 @@
 //! The API key controls: typed secrets, the key form modes, the key
 //! controls and the password pop-up, and saving a key.
 
+use fortnight_core::api_key::{self, ApiKey, SavedKey};
 use fortnight_core::vault::MIN_PASSWORD_LEN;
 use iced::widget::{button, column, container, row, text, text_input};
 use iced::{Center, Element, Fill};
@@ -149,6 +150,27 @@ impl SettingsView {
         }
     }
 
+    /// The same, as `api_key` takes it.
+    pub(super) fn saved_key(&self, which: Which) -> SavedKey {
+        let host = self.key_hosts.get(which).clone();
+        match self.key_state_of(which) {
+            KeyState::NoKey => SavedKey::None,
+            KeyState::Locked => SavedKey::Locked { host },
+            KeyState::Unlocked => SavedKey::Unlocked { host },
+        }
+    }
+
+    /// What the controls call a saved key that `which`'s endpoint, as
+    /// typed, can't use, or `None` if it can.
+    fn unused_key(&self, which: Which) -> Option<String> {
+        let llm = self.form.endpoint(which).llm();
+        let used = !llm.keyless && api_key::has_key(&llm, &[&self.saved_key(which)]);
+        (!used).then(|| match self.key_hosts.get(which) {
+            Some(host) => format!("Saved for {host}"),
+            None => "Saved, not used here".into(),
+        })
+    }
+
     pub(super) fn close_key_form(&mut self) {
         self.key_mode = KeyMode::Idle;
         self.key_error = None;
@@ -167,7 +189,10 @@ impl SettingsView {
             self.key_error = Some(e);
             return Action::None;
         }
-        let api_key = SecretString::from(self.typed_key(which).trim().to_string());
+        let api_key = ApiKey::for_url(
+            SecretString::from(self.typed_key(which).trim().to_string()),
+            &self.form.endpoint(which).base_url,
+        );
         let password = take_secret(&mut self.secrets.password);
         self.close_key_form();
         Action::SetKey {
@@ -226,15 +251,16 @@ impl SettingsView {
     pub(super) fn key_controls(&self, which: Which) -> Element<'_, Message> {
         let here = self.key_target == which;
         let mode = if here { self.key_mode } else { KeyMode::Idle };
-        let status = |label: &'static str| {
+        let status = |label: String| {
             text(label)
                 .size(theme::TEXT_BODY)
                 .style(theme::muted)
                 .width(Fill)
         };
+        let saved = |label: &str| status(self.unused_key(which).unwrap_or_else(|| label.into()));
         let line: Element<'_, Message> = match (self.key_state_of(which), mode) {
             (_, KeyMode::ConfirmRemove) => row![
-                status("Remove this key?"),
+                status("Remove this key?".into()),
                 button(text("Remove").size(theme::TEXT_BODY))
                     .padding([8, 14])
                     .style(theme::danger_button)
@@ -247,7 +273,7 @@ impl SettingsView {
             (KeyState::NoKey, _) => self.key_input(which, false),
             (_, KeyMode::Replace) => self.key_input(which, true),
             (KeyState::Locked, KeyMode::Idle) => row![
-                status("Locked"),
+                saved("Locked"),
                 secondary("Unlock", Message::Unlock),
                 secondary("Replace", Message::ShowReplace(which)),
                 remove_button(which),
@@ -256,7 +282,7 @@ impl SettingsView {
             .align_y(Center)
             .into(),
             (KeyState::Unlocked, KeyMode::Idle) => row![
-                status("Saved"),
+                saved("Saved"),
                 secondary("Replace", Message::ShowReplace(which)),
                 remove_button(which),
             ]
@@ -304,6 +330,34 @@ mod tests {
     use super::*;
     use secrecy::ExposeSecret;
 
+    fn url(v: &mut SettingsView, which: Which, url: &str) {
+        v.update(Message::BaseUrl(which, url.into()));
+    }
+
+    #[test]
+    fn a_saved_key_counts_only_for_its_own_host() {
+        let mut d = data(Settings::default(), KeyState::Unlocked);
+        d.key_hosts.main = Some("api.openai.com".into());
+        let mut v = SettingsView::new();
+        v.load(d);
+        url(&mut v, Which::Main, "https://api.openai.com/v1");
+        assert!(v.can_list_models(Which::Main));
+        assert_eq!(v.unused_key(Which::Main), None);
+        // Another address: nothing is asked of it, and the controls say
+        // whose the key is.
+        url(&mut v, Which::Main, "https://api.deepseek.com/v1");
+        assert!(!v.can_list_models(Which::Main));
+        assert!(matches!(
+            v.update(Message::LoadModels(Which::Main)),
+            Action::None
+        ));
+        assert_eq!(
+            v.unused_key(Which::Main).as_deref(),
+            Some("Saved for api.openai.com")
+        );
+        let _ = v.view();
+    }
+
     #[test]
     fn save_key_asks_for_a_password_then_emits() {
         let mut v = loaded(KeyState::NoKey);
@@ -315,6 +369,12 @@ mod tests {
         assert!(!v.password_prompt);
 
         typed(&mut v, SecretField::ApiKey, " sk-abc ");
+        assert!(matches!(
+            v.update(Message::SaveKey(Which::Main)),
+            Action::None
+        ));
+        assert!(v.key_error.is_some(), "no address the key could be for");
+        url(&mut v, Which::Main, "https://api.openai.com/v1");
         assert!(matches!(
             v.update(Message::SaveKey(Which::Main)),
             Action::FocusPassword
@@ -332,7 +392,8 @@ mod tests {
         else {
             panic!("expected SetKey");
         };
-        assert_eq!(api_key.expose_secret(), "sk-abc");
+        assert_eq!(api_key.secret().expose_secret(), "sk-abc");
+        assert_eq!(api_key.host(), Some("api.openai.com"));
         assert_eq!(password.expose_secret(), "correct horse");
         assert!(v.secrets.api_key.is_empty());
         assert!(v.secrets.password.is_empty());
@@ -354,6 +415,7 @@ mod tests {
         let mut v = loaded(KeyState::Unlocked);
         typed(&mut v, SecretField::ApiKey, "sk-main-typed");
         typed(&mut v, SecretField::DecisionKey, " ds-key ");
+        url(&mut v, Which::Decision, "https://api.deepseek.com/v1");
         assert!(matches!(
             v.update(Message::SaveKey(Which::Decision)),
             Action::FocusPassword
@@ -367,7 +429,8 @@ mod tests {
         else {
             panic!("expected SetKey for the decision key");
         };
-        assert_eq!(api_key.expose_secret(), "ds-key");
+        assert_eq!(api_key.secret().expose_secret(), "ds-key");
+        assert_eq!(api_key.host(), Some("api.deepseek.com"));
         assert_eq!(password.expose_secret(), "correct horse");
 
         let mut d = data(Settings::default(), KeyState::Unlocked);
@@ -417,6 +480,7 @@ mod tests {
     fn on_hidden_wipes_secrets_and_closes_key_forms_but_keeps_edits() {
         let mut v = loaded(KeyState::NoKey);
         v.update(Message::Model(Which::Main, "unsaved".into()));
+        url(&mut v, Which::Main, "https://api.openai.com/v1");
         typed(&mut v, SecretField::ApiKey, "sk-abc");
         v.update(Message::SaveKey(Which::Main));
         typed(&mut v, SecretField::Password, "correct horse");
@@ -441,6 +505,7 @@ mod tests {
     #[test]
     fn key_state_change_under_the_password_prompt_closes_it() {
         let mut v = loaded(KeyState::NoKey);
+        url(&mut v, Which::Main, "https://api.openai.com/v1");
         typed(&mut v, SecretField::ApiKey, "sk-abc");
         v.update(Message::SaveKey(Which::Main));
         typed(&mut v, SecretField::Password, "correct horse");

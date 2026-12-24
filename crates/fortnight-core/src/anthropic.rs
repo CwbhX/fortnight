@@ -42,7 +42,9 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::time::Duration;
 
-const MAX_TOKENS: u32 = 4096;
+/// For the whole reply, which on current models includes the thinking they do
+/// by default before the text: a limit fit for the text alone cut it off.
+const MAX_TOKENS: u32 = 16_000;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub struct AnthropicClient {
@@ -717,7 +719,7 @@ mod tests {
             body,
             json!({
                 "model": "claude-test",
-                "max_tokens": 4096,
+                "max_tokens": MAX_TOKENS,
                 "system": "sys prompt",
                 "messages": [{ "role": "user", "content": "user prompt" }],
                 "stream": false,
@@ -820,7 +822,7 @@ mod tests {
         let received = server.received_requests().await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&received[0].body).unwrap();
         assert_eq!(body["stream"], json!(true));
-        assert_eq!(body["max_tokens"], json!(4096));
+        assert_eq!(body["max_tokens"], json!(MAX_TOKENS));
         assert!(body.get("temperature").is_none());
         assert_eq!(body.as_object().unwrap().len(), 5);
     }

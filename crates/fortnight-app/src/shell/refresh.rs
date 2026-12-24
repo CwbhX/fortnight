@@ -6,7 +6,7 @@ use crate::Ready;
 use fortnight_app::top_bar::Tab;
 use fortnight_app::views::day::{self, DayData, LogLine};
 use fortnight_app::views::month::MonthData;
-use fortnight_app::views::settings::SettingsData;
+use fortnight_app::views::settings::{self, SettingsData};
 use fortnight_app::views::week::WeekData;
 use fortnight_core::domain::{Report, ReportKey, ReportKind};
 use fortnight_core::report;
@@ -112,8 +112,9 @@ impl Ready {
             self.settings_view.load(SettingsData {
                 settings: self.settings.clone(),
                 data_dir: self.data_dir.clone(),
-                key_state: self.keys.key_state(),
-                decision_key_state: self.keys.decision_key_state(),
+                key_state: self.keys.key_state(settings::Which::Main),
+                decision_key_state: self.keys.key_state(settings::Which::Decision),
+                key_hosts: self.keys.hosts(),
                 test_result: self.test_result.clone(),
                 testing: self.testing,
                 key_message: self.key_message.clone(),

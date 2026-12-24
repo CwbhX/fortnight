@@ -152,13 +152,41 @@ impl Ready {
         })
     }
 
-    /// Stores a new task, remembers it for undo, and reloads.
-    pub(super) fn add_task(&mut self, new: fortnight_core::domain::NewTask) {
-        match self.store.add_task(new) {
-            Ok(task) => self.undo.remember(Undo::Added(task.id)),
-            Err(e) => self.error = Some(e.to_string()),
-        }
+    /// Stores a new task, remembers it for undo, and reloads. `false` if the
+    /// store refused it (the error is shown).
+    pub(super) fn add_task(&mut self, new: fortnight_core::domain::NewTask) -> bool {
+        let added = match self.store.add_task(new) {
+            Ok(task) => {
+                self.undo.remember(Undo::Added(task.id));
+                true
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                false
+            }
+        };
         self.reload_tasks();
+        added
+    }
+
+    /// Stores an edited task, remembers it for undo, and reloads. `false` if
+    /// the store refused it (the error is shown).
+    pub(super) fn update_task(&mut self, task: &CoreTask) -> bool {
+        let undo = self.snapshot(task.id, true);
+        let saved = match self.store.update_task(task) {
+            Ok(()) => {
+                if let Some(undo) = undo {
+                    self.undo.remember(undo);
+                }
+                true
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                false
+            }
+        };
+        self.reload_tasks();
+        saved
     }
 
     pub(crate) fn set_status(&mut self, id: TaskId, status: TaskStatus) {
@@ -205,9 +233,9 @@ impl Ready {
         self.reload_tasks();
     }
 
-    /// Moves task `id` to `day` at `position` (a Week-tab drop): plans it
-    /// on that day if it was elsewhere. Undo puts both back.
-    pub(crate) fn move_task(&mut self, id: TaskId, day: Date, position: f64) {
+    /// Moves task `id` to `day` (a Week-tab drop): plans it on that day if it
+    /// was elsewhere, and writes `positions`. Undo puts both back.
+    pub(crate) fn move_task(&mut self, id: TaskId, day: Date, positions: &[(TaskId, f64)]) {
         if let Some(task) = self.task(id).cloned() {
             // Undo puts the old position back too.
             let undo = self.snapshot(id, false);
@@ -220,7 +248,7 @@ impl Ready {
                     ..task
                 });
             }
-            let result = result.and_then(|()| self.store.set_position(id, position));
+            let result = result.and_then(|()| self.store.set_positions(positions));
             match result {
                 Ok(()) => {
                     if let Some(undo) = undo {
@@ -236,9 +264,8 @@ impl Ready {
     /// Saves a day's notes: its free-standing log lines are replaced by one
     /// holding `notes` (none if it is empty), stamped when the first of
     /// them was, else now on today, else noon on that day. Nothing is
-    /// written when they already say the same.
-    /// Saves `day`'s notes; `false` if the store refused them (the error
-    /// is shown).
+    /// written when they already say the same. `false` if the store refused
+    /// them (the error is shown).
     pub(crate) fn save_notes(&mut self, day: Date, notes: &str) -> bool {
         let old: Vec<(EventId, Timestamp, &str)> = self
             .events
@@ -308,8 +335,8 @@ impl Ready {
                 self.local = true;
                 Task::none()
             }
-            week::Action::Move(id, day, position) => {
-                self.move_task(id, day, position);
+            week::Action::Move(id, day, positions) => {
+                self.move_task(id, day, &positions);
                 Task::none()
             }
             week::Action::SetStatus(id, status) => {
@@ -331,12 +358,10 @@ impl Ready {
                 return Task::none();
             }
             day::Action::Update(task) => {
-                let undo = self.snapshot(task.id, true);
-                let r = self.store.update_task(&task);
-                if let (Ok(()), Some(undo)) = (&r, undo) {
-                    self.undo.remember(undo);
+                if self.update_task(&task) {
+                    self.day_view.saved();
                 }
-                r
+                return Task::none();
             }
             day::Action::Delete(id) => match self.store.delete_task(id) {
                 Ok(deleted) => {
@@ -350,7 +375,9 @@ impl Ready {
                 if self.settings.due_on_added_day && new.due_on.is_none() {
                     new.due_on = new.planned_for;
                 }
-                self.add_task(new);
+                if self.add_task(new) {
+                    self.day_view.added();
+                }
                 return Task::none();
             }
             day::Action::Reorder(positions) => self.store.set_positions(&positions),

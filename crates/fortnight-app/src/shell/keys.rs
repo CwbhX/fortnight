@@ -1,16 +1,16 @@
 //! The API keys: the main and the decision model's key in memory, whether
-//! each key file exists, the "key is locked for this endpoint" rule, the LLM
-//! clients built from them, and Lock and unlock (including saving and
-//! removing a key from Settings).
+//! each key file exists and which host it is for, the LLM clients built from
+//! them, and Lock and unlock (including saving and removing a key from
+//! Settings). Which key an endpoint gets is `fortnight_core::api_key`'s
+//! decision.
 
 use super::settings_panel::load_models;
 use crate::{Message, Ready};
 use fortnight_app::views::settings::{self, KeyState};
+use fortnight_core::api_key::{self, ApiKey, KeyProblem, SavedKey};
 use fortnight_core::decision::DecisionClient;
 use fortnight_core::domain::{LlmSettings, Protocol};
-use fortnight_core::fallback;
-use fortnight_core::llm::{self, LlmClient, LlmConfig};
-use fortnight_core::secure;
+use fortnight_core::llm::{self, LlmClient};
 use fortnight_core::vault::{self, VaultError};
 use iced::Task;
 use secrecy::SecretString;
@@ -18,86 +18,138 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The saved keys: whether each key file exists, and each key while it is
-/// unlocked.
+/// One saved key.
+#[derive(Default)]
+struct Slot {
+    /// There is a key file.
+    exists: bool,
+    /// The host the key file names, for when the key is locked.
+    host: Option<String>,
+    /// The key, while it is unlocked.
+    key: Option<ApiKey>,
+}
+
+impl Slot {
+    /// Locked, if the file `path` exists.
+    fn open(path: &Path) -> Slot {
+        Slot {
+            exists: path.exists(),
+            host: vault::host(path),
+            key: None,
+        }
+    }
+
+    /// The file exists and holds `key`.
+    fn unlocked(key: ApiKey) -> Slot {
+        Slot {
+            exists: true,
+            host: key.host().map(str::to_string),
+            key: Some(key),
+        }
+    }
+
+    fn saved(&self) -> SavedKey {
+        let host = self.host.clone();
+        match (self.exists, &self.key) {
+            (false, _) => SavedKey::None,
+            (true, None) => SavedKey::Locked { host },
+            (true, Some(_)) => SavedKey::Unlocked { host },
+        }
+    }
+
+    fn state(&self) -> KeyState {
+        match self.saved() {
+            SavedKey::None => KeyState::NoKey,
+            SavedKey::Locked { .. } => KeyState::Locked,
+            SavedKey::Unlocked { .. } => KeyState::Unlocked,
+        }
+    }
+}
+
+/// The saved keys.
+#[derive(Default)]
 pub(crate) struct Keys {
-    key_exists: bool,
-    api_key: Option<SecretString>,
+    main: Slot,
     /// The decision model's own key (`vault::decision_key_path`), under the
-    /// same password: unlocked and locked together with `api_key`.
-    decision_key_exists: bool,
-    decision_key: Option<SecretString>,
+    /// same password: unlocked and locked together with `main`.
+    decision: Slot,
 }
 
 impl Keys {
     /// Both keys locked, noting which key files exist in `dir`.
     pub(crate) fn open(dir: &Path) -> Keys {
-        let key_exists = vault::key_path(dir).exists();
-        let decision_key_exists = vault::decision_key_path(dir).exists();
         Keys {
-            key_exists,
-            api_key: None,
-            decision_key_exists,
-            decision_key: None,
+            main: Slot::open(&vault::key_path(dir)),
+            decision: Slot::open(&vault::decision_key_path(dir)),
         }
     }
 
     /// Either key is unlocked.
     pub(crate) fn any_open(&self) -> bool {
-        self.api_key.is_some() || self.decision_key.is_some()
+        self.main.key.is_some() || self.decision.key.is_some()
     }
 
-    /// The saved key is locked and `llm` needs it. A keyless endpoint never
-    /// needs it; a local one (Ollama, LM Studio) works without it and gets
-    /// it only if it is unlocked.
-    fn locked_for(&self, llm: &LlmSettings) -> bool {
-        key_locked(self.key_exists, &self.api_key, llm)
+    fn slot(&self, which: settings::Which) -> &Slot {
+        match which {
+            settings::Which::Main => &self.main,
+            settings::Which::Decision => &self.decision,
+        }
+    }
+
+    fn slot_mut(&mut self, which: settings::Which) -> &mut Slot {
+        match which {
+            settings::Which::Main => &mut self.main,
+            settings::Which::Decision => &mut self.decision,
+        }
+    }
+
+    /// The main endpoint `llm` can't be used with the saved key as it is.
+    fn check_main(&self, llm: &LlmSettings) -> Result<(), KeyProblem> {
+        api_key::check(llm, &[&self.main.saved()])
     }
 
     pub(super) fn client_for(
         &self,
         llm: &LlmSettings,
     ) -> Result<(Arc<dyn LlmClient>, Option<String>), String> {
-        if self.locked_for(llm) {
-            return Err("The API key is locked. Unlock it first.".into());
-        }
-        let config = LlmConfig::from_settings(llm, self.api_key.clone());
+        self.check_main(llm).map_err(|e| e.to_string())?;
+        let config = api_key::main_config(llm, self.main.key.as_ref());
         let host = config.endpoint_host();
         let client = llm::connect(llm.protocol, config).map_err(|e| e.to_string())?;
         Ok((client, host))
     }
 
     /// The client for the decision model (`Settings::decision_llm`) with
-    /// these fields, and its host. It uses its own key if one is saved, and
-    /// otherwise the main key only on the main endpoint's host
-    /// (`fallback::decision_config`); `main` is the main endpoint's fields.
+    /// these fields, and its host.
     pub(super) fn decision_client_for(
         &self,
         llm: &LlmSettings,
-        main: &LlmSettings,
     ) -> Result<(Arc<dyn LlmClient>, Option<String>), String> {
-        if key_locked(self.decision_key_exists, &self.decision_key, llm) {
-            return Err("The decision model's API key is locked. Unlock it first.".into());
-        }
+        api_key::check(llm, &[&self.decision.saved(), &self.main.saved()])
+            .map_err(|e| e.to_string())?;
         let config =
-            fallback::decision_config(llm, main, self.api_key.clone(), self.decision_key.clone());
+            api_key::decision_config(llm, self.main.key.as_ref(), self.decision.key.as_ref());
         let host = config.endpoint_host();
         let client = llm::connect(llm.protocol, config).map_err(|e| e.to_string())?;
         Ok((client, host))
     }
 
-    pub(super) fn key_state(&self) -> KeyState {
-        key_state(self.key_exists, &self.api_key)
+    pub(super) fn key_state(&self, which: settings::Which) -> KeyState {
+        self.slot(which).state()
     }
 
-    pub(super) fn decision_key_state(&self) -> KeyState {
-        key_state(self.decision_key_exists, &self.decision_key)
+    /// The host each saved key is for, if there is one and it is known.
+    pub(super) fn hosts(&self) -> settings::PerBlock<Option<String>> {
+        settings::PerBlock {
+            main: self.main.host.clone(),
+            decision: self.decision.host.clone(),
+        }
     }
 
     /// Both keys together, for the top bar's lock: locked if either saved
     /// key is.
     pub(crate) fn any_key_state(&self) -> KeyState {
-        match (self.key_state(), self.decision_key_state()) {
+        match (self.main.state(), self.decision.state()) {
             (KeyState::NoKey, KeyState::NoKey) => KeyState::NoKey,
             (KeyState::Locked, _) | (_, KeyState::Locked) => KeyState::Locked,
             _ => KeyState::Unlocked,
@@ -110,10 +162,14 @@ impl Ready {
     pub(super) fn blocked(&self) -> Option<String> {
         if !self.settings.llm.is_configured() {
             Some("no endpoint is set up in Settings.".into())
-        } else if self.keys.locked_for(&self.settings.llm) {
-            Some("the API key is locked.".into())
         } else {
-            None
+            match self.keys.check_main(&self.settings.llm) {
+                Ok(()) => None,
+                Err(KeyProblem::Locked) => Some("the API key is locked.".into()),
+                Err(KeyProblem::OtherHost(_)) => {
+                    Some("the saved API key isn't for the address in Settings.".into())
+                }
+            }
         }
     }
 
@@ -128,11 +184,10 @@ impl Ready {
         if !self.decision_active() {
             return None;
         }
-        let config = fallback::decision_config(
+        let config = api_key::decision_config(
             &self.settings.decision_llm,
-            &self.settings.llm,
-            self.keys.api_key.clone(),
-            self.keys.decision_key.clone(),
+            self.keys.main.key.as_ref(),
+            self.keys.decision.key.as_ref(),
         );
         // Suggestions are only worth having quickly.
         DecisionClient::new(config)
@@ -148,7 +203,7 @@ impl Ready {
     ) -> Result<(Arc<dyn LlmClient>, Option<String>), String> {
         match which {
             settings::Which::Main => self.keys.client_for(llm),
-            settings::Which::Decision => self.keys.decision_client_for(llm, &self.settings.llm),
+            settings::Which::Decision => self.keys.decision_client_for(llm),
         }
     }
 
@@ -156,8 +211,8 @@ impl Ready {
     /// Reports being generated are dropped (not stored); the schedule
     /// generates them again after the next unlock.
     pub(crate) fn lock(&mut self) {
-        self.keys.api_key = None; // dropping the SecretString zeroizes it
-        self.keys.decision_key = None;
+        self.keys.main.key = None; // dropping the SecretString zeroizes it
+        self.keys.decision.key = None;
         self.reports.abort_all();
         for handle in self.key_requests.drain(..) {
             handle.abort();
@@ -169,24 +224,35 @@ impl Ready {
         self.key_message = None;
     }
 
+    /// The `which` key's file, if there is one, and the saved endpoint it
+    /// is for if it doesn't say (`vault::unlock_and_update`).
+    fn key_file(&self, which: settings::Which) -> Option<(PathBuf, LlmSettings)> {
+        let saved = match which {
+            settings::Which::Main => &self.settings.llm,
+            settings::Which::Decision => &self.settings.decision_llm,
+        };
+        self.keys
+            .slot(which)
+            .exists
+            .then(|| (self.key_path(which), saved.clone()))
+    }
+
+    fn key_path(&self, which: settings::Which) -> PathBuf {
+        match which {
+            settings::Which::Main => vault::key_path(&self.data_dir),
+            settings::Which::Decision => vault::decision_key_path(&self.data_dir),
+        }
+    }
+
     /// Opens both saved keys with `password`. Fails only if it opens
     /// neither.
     pub(crate) fn unlock(&mut self, password: SecretString) -> Task<Message> {
-        let main = self
-            .keys
-            .key_exists
-            .then(|| vault::key_path(&self.data_dir));
-        let decision = self
-            .keys
-            .decision_key_exists
-            .then(|| vault::decision_key_path(&self.data_dir));
+        let main = self.key_file(settings::Which::Main);
+        let decision = self.key_file(settings::Which::Decision);
         blocking(
-            move || {
-                let open = |p: Option<PathBuf>| p.map(|p| vault::unlock(&p, &password)).transpose();
-                match (open(main), open(decision)) {
-                    (Err(e), Err(_) | Ok(None)) | (Ok(None), Err(e)) => Err(e),
-                    (main, decision) => Ok((main.ok().flatten(), decision.ok().flatten())),
-                }
+            move || match (open(main, &password), open(decision, &password)) {
+                (Err(e), Err(_) | Ok(None)) | (Ok(None), Err(e)) => Err(e),
+                (main, decision) => Ok((main.ok().flatten(), decision.ok().flatten())),
             },
             Message::Unlocked,
         )
@@ -195,15 +261,15 @@ impl Ready {
     /// The unlock prompt's answer: the keys it opened, or why not.
     pub(crate) fn unlocked(
         &mut self,
-        result: Result<(Option<SecretString>, Option<SecretString>), VaultError>,
+        result: Result<(Option<ApiKey>, Option<ApiKey>), VaultError>,
     ) -> Task<Message> {
         match result {
             Ok((main, decision)) => {
-                if main.is_some() {
-                    self.keys.api_key = main;
+                if let Some(key) = main {
+                    self.keys.main = Slot::unlocked(key);
                 }
-                if decision.is_some() {
-                    self.keys.decision_key = decision;
+                if let Some(key) = decision {
+                    self.keys.decision = Slot::unlocked(key);
                 }
                 self.close_unlock();
                 self.key_message = None;
@@ -219,23 +285,14 @@ impl Ready {
     }
 
     /// A key `set_key` saved, or why it couldn't.
-    pub(crate) fn key_saved(&mut self, result: Result<SavedKey, VaultError>) -> Task<Message> {
+    pub(crate) fn key_saved(&mut self, result: Result<NewKey, VaultError>) -> Task<Message> {
         match result {
             Ok(saved) => {
-                let (mine, other) = match saved.which {
-                    settings::Which::Main => {
-                        self.keys.key_exists = true;
-                        (&mut self.keys.api_key, &mut self.keys.decision_key)
-                    }
-                    settings::Which::Decision => {
-                        self.keys.decision_key_exists = true;
-                        (&mut self.keys.decision_key, &mut self.keys.api_key)
-                    }
-                };
-                *mine = Some(saved.key);
+                let other = other(saved.which);
+                *self.keys.slot_mut(saved.which) = Slot::unlocked(saved.key);
                 // The password opened the other key too.
-                if saved.other.is_some() {
-                    *other = saved.other;
+                if let Some(key) = saved.other {
+                    *self.keys.slot_mut(other) = Slot::unlocked(key);
                 }
                 self.key_message = None;
                 // A new key may fix what failed.
@@ -258,27 +315,20 @@ impl Ready {
     /// Saves `api_key` as the `which` key under `password` (Settings).
     pub(super) fn set_key(
         &mut self,
-        api_key: SecretString,
+        api_key: ApiKey,
         password: SecretString,
         which: settings::Which,
     ) -> Task<Message> {
-        let main_path = vault::key_path(&self.data_dir);
-        let decision_path = vault::decision_key_path(&self.data_dir);
         self.key_message = None;
-        let (path, other) = match which {
-            settings::Which::Main => (
-                main_path,
-                self.keys.decision_key_exists.then_some(decision_path),
-            ),
-            settings::Which::Decision => (decision_path, self.keys.key_exists.then_some(main_path)),
-        };
+        let path = self.key_path(which);
+        let other = self.key_file(other(which));
         blocking(
             move || {
                 // One password for both keys: it must open the
                 // other one, if there is one.
-                let other = other.map(|p| vault::unlock(&p, &password)).transpose()?;
+                let other = open(other, &password)?;
                 vault::save(&path, &api_key, &password)?;
-                Ok(SavedKey {
+                Ok(NewKey {
                     which,
                     key: api_key,
                     other,
@@ -290,20 +340,9 @@ impl Ready {
 
     /// Removes the `which` key file and forgets the key (Settings).
     pub(super) fn remove_key(&mut self, which: settings::Which) -> Task<Message> {
-        let main_path = vault::key_path(&self.data_dir);
-        let decision_path = vault::decision_key_path(&self.data_dir);
-        let (path, exists, key) = match which {
-            settings::Which::Main => (main_path, &mut self.keys.key_exists, &mut self.keys.api_key),
-            settings::Which::Decision => (
-                decision_path,
-                &mut self.keys.decision_key_exists,
-                &mut self.keys.decision_key,
-            ),
-        };
-        match vault::remove(&path) {
+        match vault::remove(&self.key_path(which)) {
             Ok(()) => {
-                *exists = false;
-                *key = None;
+                *self.keys.slot_mut(which) = Slot::default();
                 self.key_message = None;
                 return load_models();
             }
@@ -315,24 +354,26 @@ impl Ready {
 
 /// A key `SetKey` saved, and the other key if the password opened it.
 #[derive(Debug, Clone)]
-pub(crate) struct SavedKey {
+pub(crate) struct NewKey {
     which: settings::Which,
-    key: SecretString,
-    other: Option<SecretString>,
+    key: ApiKey,
+    other: Option<ApiKey>,
 }
 
-/// The saved key is locked (`exists` but not open) and `llm` needs it
-/// (`secure::needs_saved_key`).
-fn key_locked(exists: bool, key: &Option<SecretString>, llm: &LlmSettings) -> bool {
-    exists && key.is_none() && secure::needs_saved_key(llm)
-}
-
-fn key_state(exists: bool, key: &Option<SecretString>) -> KeyState {
-    match (exists, key.is_some()) {
-        (false, _) => KeyState::NoKey,
-        (true, false) => KeyState::Locked,
-        (true, true) => KeyState::Unlocked,
+fn other(which: settings::Which) -> settings::Which {
+    match which {
+        settings::Which::Main => settings::Which::Decision,
+        settings::Which::Decision => settings::Which::Main,
     }
+}
+
+/// Unlocks a `Ready::key_file`, if there is one.
+fn open(
+    file: Option<(PathBuf, LlmSettings)>,
+    password: &SecretString,
+) -> Result<Option<ApiKey>, VaultError> {
+    file.map(|(path, saved)| vault::unlock_and_update(&path, password, &saved))
+        .transpose()
 }
 
 /// Runs blocking work (Argon2) off the UI thread.

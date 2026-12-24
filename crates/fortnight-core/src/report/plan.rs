@@ -10,6 +10,7 @@ use crate::llm::ChatRequest;
 use jiff::ToSpan;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
+use std::cmp::Reverse;
 use std::fmt::Write as _;
 
 /// How many undated open tasks the plan facts list.
@@ -27,6 +28,8 @@ pub(super) const LOOKAHEAD_DAYS: i64 = 14;
 /// an error.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlanFacts {
+    /// `Settings::recommend_overdue`: overdue tasks may be recommended.
+    pub recommend_overdue: bool,
     pub today: Date,
     #[serde(deserialize_with = "static_weekday")]
     pub today_weekday: WeekdayName,
@@ -40,10 +43,11 @@ pub struct PlanFacts {
     /// Open tasks due from today to the week's end.
     pub due_this_week: Vec<PlanTask>,
     /// Open tasks due after the week but within 14 days of today, or due
-    /// later but planned for this week (or carried over to today).
+    /// later but planned for this week or on today's list.
     pub due_soon: Vec<PlanTask>,
-    /// Open tasks without a due date: every one on the Today list, then up
-    /// to 10 more, those planned for this week first, then list order.
+    /// Open tasks without a due date: every one planned for today or carried
+    /// over, up to 10 with no planned day (highest priority first), then up
+    /// to 10 planned for later, those of this week first.
     pub undated: Vec<PlanTask>,
     pub totals: PlanTotals,
 }
@@ -79,8 +83,8 @@ pub struct PlanTask {
     pub overdue: bool,
     /// The day the user means to do it, if set.
     pub planned_for: Option<Date>,
-    /// On the Today list: planned for today, or for an earlier day and
-    /// carried over because it is still open.
+    /// On the Today list (`Task::on_today_list`): planned for today, for an
+    /// earlier day and carried over, or for no day.
     pub on_today_list: bool,
     #[serde(default, deserialize_with = "static_weekday_opt")]
     pub planned_weekday: Option<WeekdayName>,
@@ -158,6 +162,7 @@ pub fn plan_facts(
 
     // Planned for this week or carried over from an earlier day.
     let planned_this_week = |t: &Task| t.planned_for.is_some_and(|d| d <= week_end);
+    let on_today_list = |t: &Task| t.on_today_list(today);
     let to_plan = |t: &Task| {
         let days = t.due_on.map(|d| days_between(today, d));
         PlanTask {
@@ -187,21 +192,28 @@ pub fn plan_facts(
         match t.due_on {
             Some(d) if d < today => overdue.push(to_plan(t)),
             Some(d) if d <= week_end => due_this_week.push(to_plan(t)),
-            Some(d) if d <= horizon || planned_this_week(t) => due_soon.push(to_plan(t)),
+            Some(d) if d <= horizon || planned_this_week(t) || on_today_list(t) => {
+                due_soon.push(to_plan(t))
+            }
             Some(_) => {}
             None => undated_tasks.push(t),
         }
     }
-    // Tasks on today's list are always listed, so they can be recommended;
-    // the cap applies to the rest. Stable: today's list first, then planned
-    // this week, list order otherwise.
-    let on_today_list = |t: &Task| t.on_today_list(today);
-    undated_tasks.sort_by_key(|t| (!on_today_list(t), !planned_this_week(t)));
-    let on_today = undated_tasks.iter().filter(|t| on_today_list(t)).count();
-    let undated: Vec<PlanTask> = undated_tasks
-        .iter()
-        .take(on_today + MAX_UNDATED)
-        .map(|t| to_plan(t))
+    // Tasks planned by today are always listed, so they can be recommended.
+    // Those with no planned day either are on today's list too, but may be a
+    // long backlog: the most important ones are listed, up to the cap. The
+    // same number, in list order, of those planned for later.
+    let (mut backlog, planned): (Vec<&Task>, Vec<&Task>) =
+        undated_tasks.iter().partition(|t| t.planned_for.is_none());
+    backlog.sort_by_key(|t| Reverse(t.priority));
+    let (by_today, mut later): (Vec<&Task>, Vec<&Task>) =
+        planned.into_iter().partition(|t| on_today_list(t));
+    later.sort_by_key(|t| !planned_this_week(t));
+    let undated: Vec<PlanTask> = by_today
+        .into_iter()
+        .chain(backlog.into_iter().take(MAX_UNDATED))
+        .chain(later.into_iter().take(MAX_UNDATED))
+        .map(to_plan)
         .collect();
 
     let due: Vec<&PlanTask> = overdue.iter().chain(&due_this_week).collect();
@@ -229,6 +241,7 @@ pub fn plan_facts(
         overloaded: due_estimate_minutes > available_minutes,
     };
     PlanFacts {
+        recommend_overdue: settings.recommend_overdue,
         today,
         today_weekday: weekday_name(today.weekday()),
         week_start: week.start,
@@ -379,24 +392,36 @@ pub(super) fn plan_task_details(task: &PlanTask) -> String {
     s
 }
 
-/// True when there is nothing to recommend: no open task is on the Today
-/// list (planned for today or carried over) and none is overdue.
-/// Recommendations only ever come from those.
-pub fn plan_is_empty(facts: &PlanFacts) -> bool {
-    facts.overdue.is_empty()
-        && !facts
-            .due_this_week
+impl PlanFacts {
+    /// The tasks that can be recommended, the only ones: those on today's
+    /// list, and the overdue ones if they are wanted
+    /// (`Settings::recommend_overdue`).
+    pub fn candidates(&self) -> impl Iterator<Item = &PlanTask> {
+        self.overdue
             .iter()
-            .chain(&facts.due_soon)
-            .chain(&facts.undated)
-            .any(|t| t.on_today_list)
+            .chain(&self.due_this_week)
+            .chain(&self.due_soon)
+            .chain(&self.undated)
+            .filter(|t| {
+                if t.overdue {
+                    self.recommend_overdue
+                } else {
+                    t.on_today_list
+                }
+            })
+    }
+}
+
+/// True when there is nothing to recommend (`PlanFacts::candidates`).
+pub fn plan_is_empty(facts: &PlanFacts) -> bool {
+    facts.candidates().next().is_none()
 }
 
 /// The built-in system prompt for recommended tasks. The user can replace it
 /// in Settings (`Settings::plan_prompt`); `DATA_RULE` and `PLAN_FORMAT` are
 /// always added, so a custom prompt can't break the reply format.
 pub const DEFAULT_PLAN_PROMPT: &str = "\
-You pick up to three tasks the user should do first today (`today`), most important first, from the tasks on today's list (`on_today_list`: planned for today, or for an earlier day and carried over) and the overdue tasks (`overdue`: due on an earlier day and still not done). Be direct and practical.
+You pick up to three tasks the user should do first today (`today`), most important first, from the tasks on today's list (`on_today_list`: planned for today, for an earlier day and carried over, or for no day) and the overdue tasks (`overdue`: due on an earlier day and still not done). Be direct and practical.
 
 - Use only the facts provided. Do not invent tasks, deadlines or estimates.
 - Do no arithmetic: every date, day count and hour figure is already computed.
@@ -640,7 +665,7 @@ mod tests {
         let settings = Settings::default();
         let elsewhere = vec![
             due(task(1, "Wednesday's"), date(2026, 11, 18)),
-            task(2, "No day"),
+            planned(task(2, "Thursday's"), date(2026, 11, 19)),
         ];
         let facts = plan_facts(&elsewhere, &[], week, monday, &settings);
         assert!(plan_is_empty(&facts));
@@ -648,10 +673,25 @@ mod tests {
         today.push(due(task(3, "Today's"), monday));
         let facts = plan_facts(&today, &[], week, monday, &settings);
         assert!(!plan_is_empty(&facts));
-        // An overdue task is a candidate too, whatever day it sits on.
+        // So is one with no day, with a far deadline or none.
+        for deadline in [Some(date(2027, 3, 1)), None] {
+            let mut inbox = elsewhere.clone();
+            inbox.push(task(6, "No day"));
+            inbox[2].due_on = deadline;
+            let facts = plan_facts(&inbox, &[], week, monday, &settings);
+            assert_eq!(facts.candidates().map(|t| t.id).collect::<Vec<_>>(), [6]);
+        }
+        // An overdue task is a candidate too, whatever day it sits on, but
+        // only if the setting says so.
         let mut late = elsewhere;
         late.push(due(task(4, "Last week's"), date(2026, 11, 12)));
         let facts = plan_facts(&late, &[], week, monday, &settings);
+        assert!(plan_is_empty(&facts));
+        let with_overdue = Settings {
+            recommend_overdue: true,
+            ..Settings::default()
+        };
+        let facts = plan_facts(&late, &[], week, monday, &with_overdue);
         assert!(!plan_is_empty(&facts));
         // So is a task carried over from an earlier day, even with a far
         // deadline or none.
@@ -839,13 +879,17 @@ mod tests {
     #[test]
     fn undated_is_capped_but_counted() {
         let mut tasks: Vec<Task> = (1..=14).map(|i| task(i, "Undated")).collect();
-        // Planned for this week: listed first despite its position.
+        // A long backlog: the most important first, and it doesn't crowd
+        // out what is planned.
+        tasks[12].priority = 2;
         tasks[13] = planned(task(14, "Planned"), date(2026, 11, 19));
         let f = plan_facts(&tasks, &[], plan_week(), plan_today(), &Settings::default());
-        assert_eq!(f.undated.len(), MAX_UNDATED);
-        assert_eq!(f.undated[0].id, 14);
+        assert_eq!(f.undated.len(), MAX_UNDATED + 1);
+        assert_eq!(f.undated[0].id, 13);
+        assert_eq!(f.undated[1].id, 1);
+        assert_eq!(f.undated[MAX_UNDATED].id, 14);
         assert_eq!(f.totals.undated, 14);
-        assert!(plan_facts_markdown(&f).contains("No due date (showing 10 of 14)"));
+        assert!(plan_facts_markdown(&f).contains("No due date (showing 11 of 14)"));
 
         // Tasks on today's list are never cut, however many others are
         // planned for later this week and sit earlier in the list.
@@ -856,10 +900,12 @@ mod tests {
         tasks.push(planned(task(14, "Carried over"), date(2026, 11, 16)));
         tasks.push(task(15, "Someday"));
         let f = plan_facts(&tasks, &[], plan_week(), plan_today(), &Settings::default());
-        assert_eq!(f.undated.len(), MAX_UNDATED + 2);
-        assert_eq!(f.undated[0].id, 13);
-        assert_eq!(f.undated[1].id, 14);
-        assert!(f.undated[2..].iter().all(|t| !t.on_today_list));
+        assert_eq!(f.undated.len(), MAX_UNDATED + 3);
+        assert_eq!(
+            f.candidates().map(|t| t.id).collect::<Vec<_>>(),
+            [13, 14, 15]
+        );
+        assert!(f.undated[3..].iter().all(|t| !t.on_today_list));
         assert_eq!(f.totals.undated, 15);
         assert!(!plan_is_empty(&f));
     }

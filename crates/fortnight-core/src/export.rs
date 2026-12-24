@@ -173,8 +173,9 @@ fn all_markdown(
     if reports.is_empty() {
         out.push_str("\nNo reports.\n");
     }
-    // One entry per (kind, week): its newest version, plus a count of the
-    // older ones. Newest week first; within a week, Summary before Plan.
+    // One entry per (kind, week): its newest version that worked, or else
+    // its newest, plus a count of the older ones and a word about a later
+    // attempt that failed. Newest week first; within a week, Summary before Plan.
     let mut groups: BTreeMap<(Reverse<Date>, u8), Vec<&Report>> = BTreeMap::new();
     for r in reports {
         let kind_order = match r.kind {
@@ -187,11 +188,20 @@ fn all_markdown(
             .push(r);
     }
     for versions in groups.values() {
-        let Some(latest) = versions.iter().max_by_key(|r| (r.created_at, r.id)) else {
+        let newest = |r: &&&Report| (r.created_at, r.id);
+        let ready = versions.iter().filter(|r| r.status == ReportStatus::Ready);
+        let Some(latest) = ready
+            .max_by_key(newest)
+            .or_else(|| versions.iter().max_by_key(newest))
+        else {
             continue;
         };
+        let later = versions
+            .iter()
+            .filter(|r| newest(r) > newest(&latest))
+            .count();
         out.push_str(&format!("\n### {}\n\n", report_heading(latest)));
-        let earlier = versions.len() - 1;
+        let earlier = versions.len() - 1 - later;
         let mut notes: Vec<String> = Vec::new();
         if earlier > 0 {
             notes.push(format!(
@@ -201,6 +211,9 @@ fn all_markdown(
         }
         if latest.status == ReportStatus::Failed {
             notes.push("failed".into());
+        }
+        if later > 0 {
+            notes.push("a later update failed".into());
         }
         if latest.edited_md.is_some() {
             notes.push("edited".into());
@@ -631,6 +644,34 @@ mod tests {
                 &TimeZone::UTC
             )
         );
+    }
+
+    #[test]
+    fn a_failed_update_does_not_hide_the_report_it_should_have_replaced() {
+        let week = date(2026, 11, 9);
+        let summary = |id, text| {
+            let created = format!("2026-11-1{id}T16:00:00Z");
+            report(id, ReportKind::Summary, week, &created, text)
+        };
+        let mut failed = summary(3, "");
+        failed.status = ReportStatus::Failed;
+        failed.content_md = None;
+        failed.error = Some("timed out".into());
+        let reports = [summary(1, "Old"), summary(2, "Good summary"), failed];
+        let md = export_all(
+            ExportFormat::Markdown,
+            &[],
+            &[],
+            &reports,
+            TODAY,
+            &TimeZone::UTC,
+        );
+        assert!(md.contains("Good summary"), "{md}");
+        assert!(
+            md.contains("_1 earlier version · a later update failed_"),
+            "{md}"
+        );
+        assert!(!md.contains("timed out"), "{md}");
     }
 
     #[test]

@@ -138,12 +138,21 @@ const REPORT_COLUMNS: &str = "id, kind, week_start, status, digest_json, content
 
 pub struct SqliteStore {
     conn: Connection,
+    /// What "now" is for what this store writes, if not the real time.
+    now: Option<Timestamp>,
 }
 
 impl SqliteStore {
     /// Opens (creating if needed) the database at `path` and runs migrations.
     pub fn open(path: &Path) -> StoreResult<Self> {
         Self::init(Connection::open(path).map_err(db)?)
+    }
+
+    /// Stamps everything written through this store with `now` instead of
+    /// the time it is written (the CLI's `--today`).
+    pub fn at(mut self, now: Timestamp) -> Self {
+        self.now = Some(now);
+        self
     }
 
     /// An in-memory database with the schema applied. For tests.
@@ -173,7 +182,7 @@ impl SqliteStore {
         migrate(&mut conn, migrations)?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(db)?;
-        Ok(SqliteStore { conn })
+        Ok(SqliteStore { conn, now: None })
     }
 }
 
@@ -571,6 +580,10 @@ impl SqliteStore {
 }
 
 impl Store for SqliteStore {
+    fn now(&self) -> Timestamp {
+        self.now.unwrap_or_else(Timestamp::now)
+    }
+
     fn list_tasks(&self) -> StoreResult<Vec<Task>> {
         query_tasks(&self.conn, "ORDER BY position, id", [])
     }
@@ -580,7 +593,7 @@ impl Store for SqliteStore {
     }
 
     fn add_task(&self, new: NewTask) -> StoreResult<Task> {
-        let now = ts_to_sql(Timestamp::now());
+        let now = ts_to_sql(self.now());
         let tx = self.write_tx()?;
         let id: i64 = tx
             .query_row(
@@ -656,7 +669,7 @@ impl Store for SqliteStore {
             return Ok(());
         }
 
-        let now = ts_to_sql(Timestamp::now());
+        let now = ts_to_sql(self.now());
         tx.execute(
             "UPDATE tasks SET title = ?2, notes = ?3, project = ?4, due_on = ?5,
                               planned_for = ?6, estimate_minutes = ?7, priority = ?8,
@@ -706,7 +719,7 @@ impl Store for SqliteStore {
         if from == status {
             return Ok(());
         }
-        let now = ts_to_sql(Timestamp::now());
+        let now = ts_to_sql(self.now());
         let completed_at = (status == TaskStatus::Done).then_some(now.as_str());
         tx.execute(
             "UPDATE tasks SET status = ?2, completed_at = ?3, updated_at = ?4 WHERE id = ?1",
@@ -741,7 +754,7 @@ impl Store for SqliteStore {
         if events.is_empty() {
             return Ok(old);
         }
-        let now = ts_to_sql(Timestamp::now());
+        let now = ts_to_sql(self.now());
         // A task already done keeps when it was done.
         let completed_at = match old.completed_at {
             Some(at) if old.status == TaskStatus::Done => ts_to_sql(at),
@@ -945,7 +958,7 @@ impl Store for SqliteStore {
                     new.endpoint_host,
                     new.prompt_version,
                     new.error,
-                    ts_to_sql(Timestamp::now())
+                    ts_to_sql(self.now())
                 ],
                 |r| r.get(0),
             )
@@ -1977,6 +1990,18 @@ mod tests {
         s.update_task(&got).unwrap();
         assert_eq!(s.get_task(t.id).unwrap(), Some(got));
         assert_eq!(count(&s), 7);
+    }
+
+    #[test]
+    fn a_store_at_a_given_time_stamps_everything_with_it() {
+        let then: Timestamp = "2026-11-20T23:59:59Z".parse().unwrap();
+        let s = store().at(then);
+        let t = s.add_task(new_task("t")).unwrap();
+        assert_eq!((t.created_at, t.updated_at), (then, then));
+        s.set_status(t.id, Done).unwrap();
+        assert_eq!(s.get_task(t.id).unwrap().unwrap().completed_at, Some(then));
+        s.add_log(None, "note").unwrap();
+        assert!(all_events(&s).iter().all(|e| e.at == then));
     }
 
     #[test]

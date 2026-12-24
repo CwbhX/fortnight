@@ -68,7 +68,7 @@ pub fn root_url(base_url: &str) -> String {
 /// running?". `timeout` bounds each request.
 pub async fn detect(base_url: &str, timeout: Duration) -> Result<Vec<OllamaModel>, LlmError> {
     let root = root_url(base_url);
-    let http = crate::secure::client_builder()
+    let http = crate::secure::client_builder(crate::secure::is_local_endpoint(base_url))
         .connect_timeout(timeout)
         .timeout(timeout)
         .build()

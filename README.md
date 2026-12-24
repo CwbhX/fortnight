@@ -92,7 +92,7 @@ The summary updates by itself:
 
 At the top of the Today tab, Fortnight shows up to three tasks to do first, numbered. It shows fewer, or none, when nothing else is worth doing first.
 
-- On today, it picks from the day's tasks.
+- On today, it picks from the day's tasks: the ones planned for today, carried over from earlier days, or with no planned day.
 - On a later day, it picks only from the tasks planned for that day.
 - Overdue tasks are not picked unless you turn on **Recommend overdue tasks** in Settings. Then a picked overdue task shows in Recommended instead of Overdue.
 - Rust collects the facts, and the model picks the order. It weighs priority and deadlines.
@@ -171,7 +171,7 @@ This builds `target/bundle/Fortnight.app`, which starts without a terminal windo
 
 1. Start the app. Open Settings with the gear icon or `Cmd+,`.
 2. In **Model**, choose the provider. Then enter the URL and pick the model; the list fills from the endpoint. If Ollama is running, Fortnight picks it and its first chat model for you.
-3. If the endpoint needs a key, paste it and press Save. Then choose a password. The password encrypts the key on disk.
+3. If the endpoint needs a key, paste it and press Save. Then choose a password. The password encrypts the key on disk. The key works only for the address in URL, so enter that first.
 4. Press **Test**.
 5. To use a different model for Recommended tasks, tick **Use a different model** in the **Recommendations** block. Then repeat steps 2 to 4 there.
 6. Press **Save** at the top of Settings.
@@ -183,7 +183,7 @@ To use your keys later, click the lock icon in the top bar and type your passwor
 Settings has these parts, from top to bottom:
 
 - **Appearance.** Theme (match the system, light or dark), accent colour, app icon, and the width of the Today tab (Standard, Wide or Extra wide).
-- **Model.** The endpoint for everything: provider, URL, model and API key. The provider is Ollama, OpenAI-compatible or Anthropic. Ollama needs no key, so it has no key controls and never asks for a password.
+- **Model.** The endpoint for everything: provider, URL, model and API key. The provider is Ollama, OpenAI-compatible or Anthropic. Ollama needs no key, so it never asks for a password. It shows key controls only while a key is still saved, so you can remove it.
 - **Recommendations.** Recommend overdue tasks (off by default). Use a different model, which opens a second endpoint block just for Recommended tasks.
 - **Week.** The first day of the week (Sunday by default), the working days, and the work hours per day (8 by default). The load bars use the last two. You can also make new tasks due on the day you add them (off by default).
 - **Prompts.** The system prompts for the Weekly Summary and Recommended tasks. They start folded. Reset brings back the built-in prompt.
@@ -221,14 +221,16 @@ Fortnight writes nothing outside this folder. To move your data, copy the folder
 > [!WARNING]
 > If the folder is in a synced place such as Dropbox or iCloud, open it on one machine at a time. The app warns you if it finds a lock from another machine.
 
-The app makes `fortnight.lock` when it starts and removes it when it quits. The CLI never takes the lock, so it can run while the app is open. The app reads tasks again only at launch and after you change something in it. So a task the CLI adds or completes shows up after your next change, or after a restart.
+The app makes `fortnight.lock` when it starts and removes it when it quits. If another copy is still running, it gets the lock back. The CLI never takes the lock, so it can run while the app is open. The app reads tasks again only at launch and after you change something in it. So a task the CLI adds or completes shows up after your next change, or after a restart.
 
 ### Your API keys
 
 - `llm-key` and `llm-key-decision` hold your API keys. They are sealed with XChaCha20-Poly1305 under a key that Argon2id makes from your password. Someone who copies the data folder can't read them.
 - While the app is unlocked, the keys are in memory. Other programs running as you could read them there.
 - `fortnight.db` is not encrypted.
-- Fortnight sends each key only to its own endpoint. It never sends a key over plain `http` to another machine, and it doesn't follow redirects.
+- Each key belongs to the host you saved it for, and Fortnight sends it nowhere else. If you change the URL to another host, save a key for that one. The host name is in the key file, not encrypted. A key saved by an older version gets the host of the endpoint in Settings the next time you unlock the app. After that, older versions can't open the key file.
+- Recommendations uses its own key. If it has none for its host, it uses the Model key when that one is for the same host.
+- Fortnight never sends a key over plain `http` to another machine, and it doesn't follow redirects. Requests to this machine never go through a proxy.
 - If your endpoints need no key, as with a local Ollama, Fortnight never makes the key files and never asks for a password.
 
 > [!WARNING]
@@ -240,7 +242,7 @@ The app makes `fortnight.lock` when it starts and removes it when it quits. The 
 
 ```
 fortnight-cli add <words...>                    # quick-add syntax: fri, nov 20, +3d, #project, ~2h, !
-fortnight-cli list [--all] [--today] [--week]   # open tasks; --today is the Today list plus overdue; --all adds done and deleted ones
+fortnight-cli list [--all] [--today] [--week]   # open tasks; --today is the Today list (with undated tasks) plus overdue; --all adds done and deleted ones
 fortnight-cli done <id>... [--undo]             # mark tasks done, or open them again
 fortnight-cli log [--task <id>] <words...>      # add a note for today (the Today tab's Notes), or a log line on a task
 fortnight-cli summary [--week this|last|YYYY-MM-DD] [--facts]   # the weekly summary, streamed
@@ -254,6 +256,8 @@ fortnight-cli export [--format md|json] [--out <path>]           # everything, a
 - `summary`, `plan` and `run-due` take `--protocol openai|anthropic`, `--base-url`, `--model`, `--keyless` and `--password-stdin`. Fortnight assumes a different base URL needs a key unless you also pass `--keyless`.
 - For the key, the CLI uses `FORTNIGHT_LLM_API_KEY` if it is set. If not, and a key file exists, and the endpoint is not local or keyless, it asks for the password. With `--password-stdin` it reads the password from standard input.
 - `plan` uses the saved Recommendations model. Its key comes from `FORTNIGHT_DECISION_API_KEY` or `llm-key-decision`.
+- The saved key works only for the host it was saved for. For a `--base-url` on another host, give the key in `FORTNIGHT_LLM_API_KEY`.
+- `run-due` makes the summary again if its tasks have changed since, or if the last try failed. It never replaces one you edited.
 - The CLI stores each report it makes, so the app shows it too.
 
 | Exit code | Meaning |

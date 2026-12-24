@@ -50,6 +50,7 @@ use fortnight_app::views::settings::{
 };
 use fortnight_app::views::task_form;
 use fortnight_app::views::week::{self, WeekData, WeekView};
+use fortnight_core::api_key::ApiKey;
 use fortnight_core::datadir::{self, DataLock};
 use fortnight_core::domain::{
     Event, Priority, ReportKey, Settings, Task as CoreTask, TaskId, WeekRef,
@@ -68,10 +69,9 @@ use iced::{Element, Fill, Subscription, Task, Theme};
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
-use secrecy::SecretString;
 use shell::dev::{self, data_dir_flag, forced_theme, save_screenshot, shoot_after_delay};
 use shell::edits::UndoStack;
-use shell::keys::{Keys, SavedKey};
+use shell::keys::{Keys, NewKey};
 use shell::recommend::LaterDays;
 use shell::refresh::Derived;
 use shell::reports::Reports;
@@ -137,8 +137,8 @@ enum Message {
     DismissNotice,
     /// The main key and the decision model's key, each if it exists and
     /// opened with the password.
-    Unlocked(Result<(Option<SecretString>, Option<SecretString>), VaultError>),
-    KeySaved(Result<SavedKey, VaultError>),
+    Unlocked(Result<(Option<ApiKey>, Option<ApiKey>), VaultError>),
+    KeySaved(Result<NewKey, VaultError>),
     DismissError,
     Shoot,
     Shot(iced::window::Screenshot),

@@ -38,6 +38,7 @@ use crate::theme;
 use crate::views::panel::{self, LoadLine, load_line, load_view, title_bar, title_bar_alone};
 use crate::views::report_panel::{self, ReportPanel, ReportPanelData};
 use fortnight_core::domain::{ReportKind, Task, TaskId, TaskStatus, WeekRef};
+use fortnight_core::order;
 use fortnight_core::report::{self, DayLoad, fmt_hours};
 use iced::widget::text::Wrapping;
 use iced::widget::{
@@ -120,8 +121,8 @@ pub enum Action {
     /// Something the embedded report panel asked for.
     Panel(report_panel::Action),
     /// A card was dragged: plan it for `Date` (if it isn't already its
-    /// day) and set its position to the `f64`.
-    Move(TaskId, Date, f64),
+    /// day) and write these positions (`order::place`).
+    Move(TaskId, Date, Vec<(TaskId, f64)>),
     /// Open the new-task dialog for this day.
     NewTask(Date),
     /// A card was clicked: open the task dialog to edit it.
@@ -247,7 +248,7 @@ impl WeekView {
                     return Action::None;
                 };
                 match drop_position(task, &self.layout.tasks(&data.tasks, day), day, before) {
-                    Some(position) => Action::Move(drag.id, day, position),
+                    Some(positions) => Action::Move(drag.id, day, positions),
                     None => Action::None,
                 }
             }
@@ -274,7 +275,7 @@ impl WeekView {
         let mut contents = Row::new().spacing(theme::SPACING);
         for column in &self.layout.columns {
             let spec = &column.spec;
-            let day = spec.days[0];
+            let day = spec.new_day(data.today);
             let mut free =
                 mouse_area(container(space()).width(Fill).height(Fill).style(
                     drop_target(
@@ -470,6 +471,15 @@ struct ColumnSpec {
     is_today: bool,
 }
 
+impl ColumnSpec {
+    /// The day a task added to or dropped on the column as a whole goes to:
+    /// its first one that isn't over, or its last.
+    fn new_day(&self, today: Date) -> Date {
+        let still = self.days.iter().copied().find(|d| *d >= today);
+        still.unwrap_or(self.days[self.days.len() - 1])
+    }
+}
+
 /// The columns to show: every working day in week order, then the shared
 /// non-working column when one of its days has tasks (`days` from
 /// `by_day`).
@@ -587,7 +597,7 @@ fn day_column<'a>(
 ) -> Element<'a, Message> {
     let list = card_list(data, layout, &column.spec, drag, held);
     container(column![
-        column_title(column),
+        column_title(column, data.today),
         container(Column::new().spacing(8).width(Fill).push(list)).padding(theme::SPACING)
     ])
     .padding(COLUMN_RING)
@@ -597,7 +607,7 @@ fn day_column<'a>(
 
 /// A column's title bar: the heading (opens the day), the `+` and the load
 /// bar.
-fn column_title<'a>(column: &DayColumn) -> Element<'a, Message> {
+fn column_title<'a>(column: &DayColumn, today: Date) -> Element<'a, Message> {
     let spec = &column.spec;
     let name_style: fn(&Theme) -> text::Style = if spec.is_today {
         theme::accent
@@ -623,12 +633,12 @@ fn column_title<'a>(column: &DayColumn) -> Element<'a, Message> {
     .width(Fill)
     .style(theme::text_button)
     .on_press(Message::OpenDay(column.open_day));
-    // `+` in the top right: a new task for the column's (first) day.
+    // `+` in the top right: a new task for the column's day (`new_day`).
     let add = tooltip(
         button(theme::icon(theme::Icon::Plus))
             .padding(2)
             .style(theme::icon_button)
-            .on_press(Message::AddTask(spec.days[0])),
+            .on_press(Message::AddTask(spec.new_day(today))),
         theme::tip("Add a task"),
         tooltip::Position::Bottom,
     );
@@ -789,10 +799,15 @@ fn slot<'a>(line: bool) -> Element<'a, Message> {
 }
 
 /// Where `task` goes when dropped on `day`, before the open task `before`
-/// (or after the day's open tasks): its new `position`, between its new
-/// neighbours. `None` when nothing would change (same day, same place).
+/// (or after the day's open tasks): the positions to write
+/// (`order::place`). `None` when nothing would change (same day, same place).
 /// `on_day` is the day's tasks (`Layout::tasks`).
-fn drop_position(task: &Task, on_day: &[&Task], day: Date, before: Option<TaskId>) -> Option<f64> {
+fn drop_position(
+    task: &Task,
+    on_day: &[&Task],
+    day: Date,
+    before: Option<TaskId>,
+) -> Option<Vec<(TaskId, f64)>> {
     let id = task.id;
     let open: Vec<&Task> = on_day
         .iter()
@@ -814,13 +829,7 @@ fn drop_position(task: &Task, on_day: &[&Task], day: Date, before: Option<TaskId
             return None;
         }
     }
-    let position = match (index.checked_sub(1).map(|i| others[i]), others.get(index)) {
-        (Some(prev), Some(next)) => (prev.position + next.position) / 2.0,
-        (None, Some(next)) => next.position - 1.0,
-        (Some(prev), None) => prev.position + 1.0,
-        (None, None) => task.position,
-    };
-    Some(position)
+    Some(order::place(task, &others, index))
 }
 
 /// The card itself: checkbox, priority, title and the meta line.
@@ -1020,10 +1029,13 @@ mod tests {
             .collect()
     }
 
-    /// `drop_position` as the view calls it, from all the tasks.
+    /// The position `drop_position` gives the task, from all the tasks, as
+    /// the view calls it (its own, if it writes none).
     fn drop_at(tasks: &[Task], id: TaskId, day: Date, before: Option<TaskId>) -> Option<f64> {
         let task = tasks.iter().find(|t| t.id == id)?;
-        drop_position(task, &on_day(tasks, day), day, before)
+        let writes = drop_position(task, &on_day(tasks, day), day, before)?;
+        assert!(writes.iter().all(|(moved, _)| *moved == id), "{writes:?}");
+        Some(writes.first().map_or(task.position, |(_, p)| *p))
     }
 
     fn line_at(tasks: &[Task], id: TaskId, day: Date, before: Option<TaskId>) -> bool {
@@ -1223,7 +1235,7 @@ mod tests {
         assert!(v.dragging().is_some());
         v.update(Message::Hover(wed, None));
         let _ = v.view();
-        assert_eq!(v.update(Message::EndDrag), Action::Move(1, wed, 1.0));
+        assert_eq!(v.update(Message::EndDrag), Action::Move(1, wed, vec![]));
         assert!(v.drag.is_none());
 
         // A press let go without moving is a click: edit the task.
@@ -1298,7 +1310,27 @@ mod tests {
         v.update(Message::Moved(Point::new(0.0, 40.0)));
         v.update(Message::Hover(tue, Some(1)));
         let _ = v.view();
-        assert_eq!(v.update(Message::EndDrag), Action::Move(2, tue, 0.0));
+        assert_eq!(
+            v.update(Message::EndDrag),
+            Action::Move(2, tue, vec![(2, 0.0)])
+        );
+    }
+
+    /// Week starting on Sunday: "Sun, Sat" is one column, and on a Wednesday
+    /// its Sunday is over.
+    #[test]
+    fn the_shared_column_takes_new_tasks_on_a_day_that_is_not_over() {
+        let (sun, sat) = (date(2026, 11, 15), date(2026, 11, 21));
+        let spec = ColumnSpec {
+            days: vec![sun, sat],
+            weekend: true,
+            is_today: false,
+        };
+        assert_eq!(spec.new_day(date(2026, 11, 14)), sun);
+        assert_eq!(spec.new_day(sun), sun);
+        assert_eq!(spec.new_day(date(2026, 11, 18)), sat);
+        assert_eq!(spec.new_day(sat), sat);
+        assert_eq!(spec.new_day(date(2026, 12, 1)), sat);
     }
 
     #[test]

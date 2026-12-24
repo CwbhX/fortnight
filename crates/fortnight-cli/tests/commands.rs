@@ -228,7 +228,7 @@ fn list_today_and_week_filters_keep_overdue() {
             today: true,
             ..ListArgs::default()
         }),
-        ["overdue", "late", "carried", "today"]
+        ["overdue", "late", "carried", "today", "undated"]
     );
     // --all adds what was planned for today and is closed, nothing else.
     assert_eq!(
@@ -237,7 +237,7 @@ fn list_today_and_week_filters_keep_overdue() {
             all: true,
             ..ListArgs::default()
         }),
-        ["overdue", "late", "carried", "today", "closed"]
+        ["overdue", "late", "carried", "today", "closed", "undated"]
     );
     assert_eq!(
         titles(ListArgs {
@@ -662,6 +662,39 @@ async fn run_due_generates_what_is_due_once() {
         .await
         .unwrap();
     assert_eq!(text(out), "Nothing is due.\n");
+}
+
+/// A summary that is no longer right is made again, as the app does, but
+/// not one the user has edited.
+#[tokio::test]
+async fn run_due_updates_a_stale_summary_but_never_an_edited_one() {
+    let when = now(date(2026, 11, 20));
+    let s = seeded().at(when.timestamp());
+    let mock = Arc::new(MockClient::new("## Summary"));
+    let run = || async {
+        let mut out = Vec::new();
+        commands::run_due(&s, &when, &|_| Ok(handle(&mock)), &mut out)
+            .await
+            .unwrap();
+        text(out)
+    };
+    assert!(run().await.contains("ready"));
+    assert_eq!(run().await, "Nothing is due.\n");
+    // Something else gets done that week.
+    let late = add_task(&s, "Finished after all", Some(date(2026, 11, 20)));
+    s.set_status(late.id, TaskStatus::Done).unwrap();
+    assert!(run().await.contains("ready"));
+    assert_eq!(run().await, "Nothing is due.\n");
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
+
+    let newest = &s
+        .list_reports(ReportKind::Summary, date(2026, 11, 16))
+        .unwrap()[0];
+    s.set_report_edit(newest.id, Some("mine")).unwrap();
+    let more = add_task(&s, "One more", Some(date(2026, 11, 20)));
+    s.set_status(more.id, TaskStatus::Done).unwrap();
+    assert_eq!(run().await, "Nothing is due.\n");
+    assert_eq!(mock.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

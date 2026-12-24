@@ -8,17 +8,22 @@
 //! `--password-stdin` or a terminal prompt), otherwise no key. The key is
 //! never printed, logged or saved.
 //!
+//! A saved key only goes to the host it was saved for
+//! (`fortnight_core::api_key`): overriding the base URL with another host
+//! needs a key from the environment, which is for the endpoint of this run.
+//!
 //! The saved decision model (`Settings::decision_llm`, recommended tasks
 //! only) has its own optional key: `FORTNIGHT_DECISION_API_KEY`, then
 //! `llm-key-decision`, opened with the same password in the same prompt.
-//! Without one it borrows the main key on the main endpoint's host. Only a
-//! run that makes recommendations opens it.
+//! Without one for its host it borrows the main key if that is. Only a run
+//! that makes recommendations opens it.
 
 use crate::args::LlmArgs;
 use crate::error::{CliError, CliResult};
+use fortnight_core::api_key::{self, ApiKey, host_of};
 use fortnight_core::domain::{LlmSettings, Protocol};
-use fortnight_core::fallback::{self, Endpoint, PlanRoute};
-use fortnight_core::llm::{self, LlmConfig, LlmError};
+use fortnight_core::fallback::{Endpoint, PlanRoute};
+use fortnight_core::llm::{self, LlmError};
 use fortnight_core::secure;
 use fortnight_core::vault::{self, VaultError};
 use secrecy::SecretString;
@@ -94,53 +99,110 @@ pub fn effective_settings(
     Ok(out)
 }
 
-/// Which saved keys a run needs: a local endpoint needs none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeyNeeds {
-    pub main: bool,
-    pub decision: bool,
+/// The key files a run opens, each with the saved endpoint its key is for
+/// if the file doesn't say (`ApiKey::or_for`).
+#[derive(Debug, Clone, Default)]
+pub struct KeyFiles {
+    pub main: Option<(PathBuf, LlmSettings)>,
+    pub decision: Option<(PathBuf, LlmSettings)>,
 }
 
-/// The main key and the decision model's key for this run. An environment
-/// key (`env` = `FORTNIGHT_LLM_API_KEY`, `FORTNIGHT_DECISION_API_KEY`) wins;
-/// otherwise each needed key file that exists is opened with one password,
-/// asked for once: one line of `stdin` when `password_stdin` is set,
-/// otherwise whatever `prompt` returns (the terminal prompt in the real
-/// program). Both files share that password (the app keeps them so). It
-/// fails if the main key file doesn't open, or if only the decision key
-/// file was needed and it doesn't open. A decision key file that doesn't
-/// open beside a main one that does is left out.
+/// The keys of a run: the environment's (`env`: main, decision), or else
+/// those in `files`, opened with one password, asked for once: one line of
+/// `stdin` when `password_stdin` is set, otherwise whatever `prompt` returns
+/// (the terminal prompt in the real program). Both files share that password
+/// (the app keeps them so). It fails if the main key file doesn't open, or
+/// if only the decision key file was needed and it doesn't open. A decision
+/// key file that doesn't open beside a main one that does is left out.
 pub fn resolve_keys(
-    data_dir: &Path,
-    needs: KeyNeeds,
-    env: (Option<SecretString>, Option<SecretString>),
+    files: KeyFiles,
+    env: (Option<ApiKey>, Option<ApiKey>),
     password_stdin: bool,
     stdin: &mut dyn BufRead,
     prompt: &mut dyn FnMut() -> std::io::Result<String>,
-) -> CliResult<(Option<SecretString>, Option<SecretString>)> {
+) -> CliResult<(Option<ApiKey>, Option<ApiKey>)> {
     let (env_main, env_decision) = env;
-    let file = |needed: bool, env: &Option<SecretString>, path: PathBuf| {
-        (needed && env.is_none() && path.exists()).then_some(path)
-    };
-    let main_path = file(needs.main, &env_main, vault::key_path(data_dir));
-    let decision_path = file(
-        needs.decision,
-        &env_decision,
-        vault::decision_key_path(data_dir),
-    );
-    if main_path.is_none() && decision_path.is_none() {
+    let main = files.main.filter(|_| env_main.is_none());
+    let decision = files.decision.filter(|_| env_decision.is_none());
+    if main.is_none() && decision.is_none() {
         return Ok((env_main, env_decision));
     }
     let password = read_password(password_stdin, stdin, prompt)?;
-    let open = |p: Option<PathBuf>| p.map(|p| vault::unlock(&p, &password)).transpose();
+    let open = |file: Option<(PathBuf, LlmSettings)>| {
+        file.map(|(path, saved)| vault::unlock(&path, &password).map(|key| key.or_for(&saved)))
+            .transpose()
+    };
     let unlock_error = |e: VaultError| match e {
         VaultError::WrongPassword => CliError::failure("wrong password"),
         e => CliError::failure(e.to_string()),
     };
-    match (open(main_path), open(decision_path)) {
+    match (open(main), open(decision)) {
         (Err(e), _) | (Ok(None), Err(e)) => Err(unlock_error(e)),
         (Ok(main), decision) => Ok((env_main.or(main), env_decision.or(decision.ok().flatten()))),
     }
+}
+
+/// The key file at `path` and the host its key is for, from the file or,
+/// failing that, `saved`. `None` if there is no file.
+fn key_file(
+    path: PathBuf,
+    saved: &LlmSettings,
+) -> Option<((PathBuf, LlmSettings), Option<String>)> {
+    if !path.exists() {
+        return None;
+    }
+    let host =
+        vault::host(&path).or_else(|| (!saved.keyless).then(|| host_of(&saved.base_url)).flatten());
+    Some(((path, saved.clone()), host))
+}
+
+/// Which key files to open so that `llm` (the main endpoint of this run)
+/// and `decision` have their keys. `saved` is the main endpoint in the
+/// settings. `has_env_key`: the main key comes from the environment.
+///
+/// A saved main key for another host than `llm`'s is an error, before any
+/// password is asked for.
+fn key_files(
+    data_dir: &Path,
+    saved: &LlmSettings,
+    llm: &LlmSettings,
+    decision: &LlmSettings,
+    has_env_key: bool,
+) -> CliResult<KeyFiles> {
+    let main = key_file(vault::key_path(data_dir), saved);
+    let own = key_file(vault::decision_key_path(data_dir), decision);
+    let is_for = |host: &Option<String>, llm: &LlmSettings| {
+        host.is_some() && *host == host_of(&llm.base_url)
+    };
+    // A keyless or local endpoint (Ollama, LM Studio) needs no key: its
+    // file isn't opened, so there is no password prompt. The environment
+    // keys still apply to a local one, for a local proxy.
+    let main_needed = secure::needs_saved_key(llm) && !has_env_key;
+    if main_needed
+        && let Some((_, host)) = &main
+        && !is_for(host, llm)
+    {
+        let sent_to = host_of(&llm.base_url).unwrap_or_else(|| llm.base_url.clone());
+        return Err(CliError::failure(format!(
+            "the saved API key is for {}, not {sent_to}. Give this endpoint's key in \
+             FORTNIGHT_LLM_API_KEY, or use --keyless if it needs none.",
+            host.as_deref().unwrap_or("another endpoint"),
+        )));
+    }
+    let decision_needed = decision.is_configured() && secure::needs_saved_key(decision);
+    let own = own.filter(|(_, host)| decision_needed && is_for(host, decision));
+    let borrowed = decision_needed
+        && own.is_none()
+        && !has_env_key
+        && main
+            .as_ref()
+            .is_some_and(|(_, host)| is_for(host, decision));
+    Ok(KeyFiles {
+        main: main
+            .filter(|_| main_needed || borrowed)
+            .map(|(file, _)| file),
+        decision: own.map(|(file, _)| file),
+    })
 }
 
 /// One line of `stdin` with `password_stdin`, otherwise `prompt`'s answer.
@@ -179,11 +241,10 @@ fn connect_error(e: LlmError) -> CliError {
     }
 }
 
-/// The client for these settings and this key (dropped for a keyless
-/// endpoint). Not configured is a usage error (exit 2), any other problem a
+/// The client for these settings, with this key if it is for their host. Not configured is a usage error (exit 2), any other problem a
 /// failure (exit 1).
-pub fn build_client(llm: &LlmSettings, api_key: Option<SecretString>) -> CliResult<LlmHandle> {
-    let config = LlmConfig::from_settings(llm, api_key);
+pub fn build_client(llm: &LlmSettings, key: Option<&ApiKey>) -> CliResult<LlmHandle> {
+    let config = api_key::main_config(llm, key);
     let host = config.endpoint_host();
     let client = llm::connect(llm.protocol, config).map_err(connect_error)?;
     Ok(LlmHandle {
@@ -193,18 +254,16 @@ pub fn build_client(llm: &LlmSettings, api_key: Option<SecretString>) -> CliResu
 }
 
 /// Adds the saved decision model to `handle`, unless it isn't configured
-/// or can't be built. `main` is the endpoint `handle` talks to. The
-/// decision model uses `decision_key` if given, otherwise `main_key` only on
-/// that host.
+/// or can't be built. It uses whichever key is for its host
+/// (`api_key::decision_config`).
 pub fn with_decision(
     mut handle: LlmHandle,
     decision: &LlmSettings,
-    main: &LlmSettings,
-    main_key: Option<SecretString>,
-    decision_key: Option<SecretString>,
+    main_key: Option<&ApiKey>,
+    decision_key: Option<&ApiKey>,
 ) -> LlmHandle {
     if decision.is_configured() {
-        let config = fallback::decision_config(decision, main, main_key, decision_key);
+        let config = api_key::decision_config(decision, main_key, decision_key);
         let host = config.endpoint_host();
         handle.decision = llm::connect(decision.protocol, config)
             .ok()
@@ -253,28 +312,24 @@ pub fn connect_with(
     if !llm.is_configured() {
         return Err(CliError::not_configured(NOT_CONFIGURED));
     }
-    // A keyless or local endpoint (Ollama, LM Studio) needs no key: its
-    // file isn't opened, so there is no password prompt. The environment
-    // keys still apply to a local one, for a local proxy.
-    let needs = KeyNeeds {
-        main: secure::needs_saved_key(&llm),
-        decision: decision.is_configured() && secure::needs_saved_key(&decision),
-    };
+    // An environment key is given for the endpoint of this run.
+    let (env_main, env_decision) = process.keys;
+    let env_main = env_main.map(|k| ApiKey::for_url(k, &llm.base_url));
+    let env_decision = env_decision.map(|k| ApiKey::for_url(k, &decision.base_url));
+    let files = key_files(data_dir, saved, &llm, &decision, env_main.is_some())?;
     let (main_key, decision_key) = resolve_keys(
-        data_dir,
-        needs,
-        process.keys,
+        files,
+        (env_main, env_decision),
         flags.password_stdin,
         process.stdin,
         process.prompt,
     )?;
-    let handle = build_client(&llm, main_key.clone())?;
+    let handle = build_client(&llm, main_key.as_ref())?;
     Ok(with_decision(
         handle,
         &decision,
-        &llm,
-        main_key,
-        decision_key,
+        main_key.as_ref(),
+        decision_key.as_ref(),
     ))
 }
 
@@ -331,21 +386,40 @@ mod tests {
         || panic!("must not prompt")
     }
 
+    const MAIN: &str = "https://api.example.com/v1";
+    const DECISION: &str = "https://decide.example.com/v1";
+
+    /// A key for the endpoint at `url`.
+    fn key(s: &str, url: &str) -> ApiKey {
+        ApiKey::for_url(secret(s), url)
+    }
+
+    fn exposed(k: Option<ApiKey>) -> Option<String> {
+        k.map(|k| k.secret().expose_secret().to_string())
+    }
+
+    /// The key files in `dir` that a run needing the `main` and/or the
+    /// `decision` key opens.
+    fn files(dir: &Path, main: bool, decision: bool) -> KeyFiles {
+        let file = |needed: bool, path: PathBuf, url| {
+            (needed && path.exists()).then(|| (path, settings(url, false)))
+        };
+        KeyFiles {
+            main: file(main, vault::key_path(dir), MAIN),
+            decision: file(decision, vault::decision_key_path(dir), DECISION),
+        }
+    }
+
     /// `resolve_keys` for the main key only.
     fn resolve_key(
         data_dir: &Path,
-        env_key: Option<SecretString>,
+        env_key: Option<ApiKey>,
         password_stdin: bool,
         stdin: &mut dyn BufRead,
         prompt: &mut dyn FnMut() -> std::io::Result<String>,
-    ) -> CliResult<Option<SecretString>> {
-        let needs = KeyNeeds {
-            main: true,
-            decision: false,
-        };
+    ) -> CliResult<Option<ApiKey>> {
         let (key, _) = resolve_keys(
-            data_dir,
-            needs,
+            files(data_dir, true, false),
             (env_key, None),
             password_stdin,
             stdin,
@@ -390,13 +464,13 @@ mod tests {
         std::fs::write(vault::key_path(&dir), b"not even a real key file").unwrap();
         let got = resolve_key(
             &dir,
-            Some(secret("sk-env")),
+            Some(key("sk-env", MAIN)),
             true,
             &mut std::io::Cursor::new(b"ignored\n".to_vec()),
             &mut no_prompt(),
         )
         .unwrap();
-        assert_eq!(got.unwrap().expose_secret(), "sk-env");
+        assert_eq!(exposed(got).as_deref(), Some("sk-env"));
     }
 
     #[test]
@@ -418,7 +492,7 @@ mod tests {
         let dir = temp_dir("stdin");
         vault::save(
             &vault::key_path(&dir),
-            &secret("sk-from-file"),
+            &key("sk-from-file", MAIN),
             &secret("correct horse"),
         )
         .unwrap();
@@ -430,7 +504,7 @@ mod tests {
             &mut no_prompt(),
         )
         .unwrap();
-        assert_eq!(got.unwrap().expose_secret(), "sk-from-file");
+        assert_eq!(exposed(got).as_deref(), Some("sk-from-file"));
 
         let err = resolve_key(
             &dir,
@@ -449,7 +523,7 @@ mod tests {
         let dir = temp_dir("prompt");
         vault::save(
             &vault::key_path(&dir),
-            &secret("sk-p"),
+            &key("sk-p", MAIN),
             &secret("hunter2hunter2"),
         )
         .unwrap();
@@ -465,7 +539,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(got.unwrap().expose_secret(), "sk-p");
+        assert_eq!(exposed(got).as_deref(), Some("sk-p"));
         assert_eq!(asked, 1);
 
         let err = resolve_key(
@@ -483,31 +557,32 @@ mod tests {
     fn one_password_opens_both_key_files() {
         let dir = temp_dir("both-keys");
         let pw = secret("correct horse");
-        vault::save(&vault::key_path(&dir), &secret("sk-main"), &pw).unwrap();
-        vault::save(&vault::decision_key_path(&dir), &secret("sk-dec"), &pw).unwrap();
-        let both = KeyNeeds {
-            main: true,
-            decision: true,
-        };
+        vault::save(&vault::key_path(&dir), &key("sk-main", MAIN), &pw).unwrap();
+        vault::save(
+            &vault::decision_key_path(&dir),
+            &key("sk-dec", DECISION),
+            &pw,
+        )
+        .unwrap();
         let mut prompts = 0;
-        let (main, decision) =
-            resolve_keys(&dir, both, (None, None), false, &mut &b""[..], &mut || {
+        let (main, decision) = resolve_keys(
+            files(&dir, true, true),
+            (None, None),
+            false,
+            &mut &b""[..],
+            &mut || {
                 prompts += 1;
                 Ok("correct horse".into())
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert_eq!(prompts, 1);
-        assert_eq!(main.unwrap().expose_secret(), "sk-main");
-        assert_eq!(decision.unwrap().expose_secret(), "sk-dec");
+        assert_eq!(exposed(main).as_deref(), Some("sk-main"));
+        assert_eq!(exposed(decision).as_deref(), Some("sk-dec"));
 
         // A local main endpoint: only the decision key is opened.
-        let decision_only = KeyNeeds {
-            main: false,
-            decision: true,
-        };
         let (main, decision) = resolve_keys(
-            &dir,
-            decision_only,
+            files(&dir, false, true),
             (None, None),
             true,
             &mut &b"correct horse\n"[..],
@@ -515,24 +590,22 @@ mod tests {
         )
         .unwrap();
         assert!(main.is_none());
-        assert_eq!(decision.unwrap().expose_secret(), "sk-dec");
+        assert_eq!(exposed(decision).as_deref(), Some("sk-dec"));
 
         // Environment keys win and need no password.
         let (main, decision) = resolve_keys(
-            &dir,
-            both,
-            (Some(secret("env-main")), Some(secret("env-dec"))),
+            files(&dir, true, true),
+            (Some(key("env-main", MAIN)), Some(key("env-dec", DECISION))),
             false,
             &mut &b""[..],
             &mut no_prompt(),
         )
         .unwrap();
-        assert_eq!(main.unwrap().expose_secret(), "env-main");
-        assert_eq!(decision.unwrap().expose_secret(), "env-dec");
+        assert_eq!(exposed(main).as_deref(), Some("env-main"));
+        assert_eq!(exposed(decision).as_deref(), Some("env-dec"));
 
         let err = resolve_keys(
-            &dir,
-            both,
+            files(&dir, true, true),
             (None, None),
             true,
             &mut &b"wrong password\n"[..],
@@ -550,10 +623,11 @@ mod tests {
             model: "llama3.2".into(),
             keyless,
         };
+        let k = key("sk-1", "http://192.168.1.20:11434/v1");
         // With the key, plain http to another machine is refused...
-        assert!(build_client(&lan(false), Some(secret("sk-1"))).is_err());
+        assert!(build_client(&lan(false), Some(&k)).is_err());
         // ...but a keyless endpoint drops the key and connects.
-        assert!(build_client(&lan(true), Some(secret("sk-1"))).is_ok());
+        assert!(build_client(&lan(true), Some(&k)).is_ok());
     }
 
     #[test]
@@ -636,12 +710,12 @@ mod tests {
         let dir = temp_dir("summary-no-decision");
         vault::save(
             &vault::decision_key_path(&dir),
-            &secret("sk-dec"),
+            &key("sk-dec", DECISION),
             &secret("pw-pw-pw-pw"),
         )
         .unwrap();
         let main = settings("http://localhost:11434/v1", true);
-        let decision = settings("https://api.example.com/v1", false);
+        let decision = settings(DECISION, false);
         let flags = LlmArgs::default();
         // The summary asks for nothing and has no decision model.
         let h = connect(&main, &decision, &flags, &dir, false, &mut no_prompt()).unwrap();
@@ -654,7 +728,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(asked, 1);
-        assert_eq!(h.decision.unwrap().host.as_deref(), Some("api.example.com"));
+        assert_eq!(
+            h.decision.unwrap().host.as_deref(),
+            Some("decide.example.com")
+        );
     }
 
     #[test]
@@ -663,14 +740,14 @@ mod tests {
         // The main file is corrupt; the decision file opens.
         std::fs::write(vault::key_path(&dir), b"not a key file").unwrap();
         let pw = secret("correct horse");
-        vault::save(&vault::decision_key_path(&dir), &secret("sk-dec"), &pw).unwrap();
-        let both = KeyNeeds {
-            main: true,
-            decision: true,
-        };
+        vault::save(
+            &vault::decision_key_path(&dir),
+            &key("sk-dec", DECISION),
+            &pw,
+        )
+        .unwrap();
         let err = resolve_keys(
-            &dir,
-            both,
+            files(&dir, true, true),
             (None, None),
             true,
             &mut &b"correct horse\n"[..],
@@ -682,18 +759,17 @@ mod tests {
         // A decision file that doesn't open beside a good main one is left
         // out (the decision model then borrows the main key on its host).
         let dir = temp_dir("decision-fails");
-        vault::save(&vault::key_path(&dir), &secret("sk-main"), &pw).unwrap();
+        vault::save(&vault::key_path(&dir), &key("sk-main", MAIN), &pw).unwrap();
         std::fs::write(vault::decision_key_path(&dir), b"not a key file").unwrap();
         let (main, decision) = resolve_keys(
-            &dir,
-            both,
+            files(&dir, true, true),
             (None, None),
             true,
             &mut &b"correct horse\n"[..],
             &mut no_prompt(),
         )
         .unwrap();
-        assert_eq!(main.unwrap().expose_secret(), "sk-main");
+        assert_eq!(exposed(main).as_deref(), Some("sk-main"));
         assert!(decision.is_none());
     }
 
@@ -732,9 +808,82 @@ mod tests {
                 .unwrap()
                 .keyless
         );
-        // The key now reaches the overriding endpoint.
-        let h = build_client(&got, Some(secret("sk-1"))).unwrap();
-        assert_eq!(h.main.host.as_deref(), Some("api.openai.com"));
+    }
+
+    /// Overriding the endpoint with another host never sends it the saved
+    /// key, nor asks for its password; the same host still gets it.
+    #[test]
+    fn a_saved_key_stays_with_its_host() {
+        let dir = temp_dir("other-host");
+        let pw = "pw-pw-pw-pw";
+        vault::save(&vault::key_path(&dir), &key("sk", MAIN), &secret(pw)).unwrap();
+        let saved = settings(MAIN, false);
+        let none = LlmSettings::default();
+        let to = |url: &str| LlmArgs {
+            base_url: Some(url.into()),
+            ..LlmArgs::default()
+        };
+        let other = to("https://other.example/v1");
+        let err = connect(&saved, &none, &other, &dir, false, &mut no_prompt())
+            .err()
+            .unwrap();
+        assert_eq!(err.code, 1);
+        assert!(
+            err.message
+                .contains("is for api.example.com, not other.example"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("FORTNIGHT_LLM_API_KEY"));
+        // An environment key is for the endpoint of the run.
+        let given = connect_with(
+            &saved,
+            &none,
+            &other,
+            &dir,
+            false,
+            Process {
+                var: &|_| None,
+                keys: (Some(secret("other-key")), None),
+                stdin: &mut &b""[..],
+                prompt: &mut no_prompt(),
+            },
+        );
+        assert!(given.is_ok());
+        let mut asked = 0;
+        let same = to("https://api.example.com/v2");
+        connect(&saved, &none, &same, &dir, false, &mut || {
+            asked += 1;
+            Ok(pw.into())
+        })
+        .unwrap();
+        assert_eq!(asked, 1);
+    }
+
+    #[test]
+    fn key_files_opens_only_what_the_endpoints_can_use() {
+        let dir = temp_dir("key-files");
+        let pw = secret("pw-pw-pw-pw");
+        vault::save(&vault::key_path(&dir), &key("sk", MAIN), &pw).unwrap();
+        let (main, local) = (
+            settings(MAIN, false),
+            settings("http://localhost:1/v1", true),
+        );
+        let opens = |llm: &LlmSettings, decision: &LlmSettings| {
+            let f = key_files(&dir, llm, llm, decision, false).unwrap();
+            (f.main.is_some(), f.decision.is_some())
+        };
+        let none = LlmSettings::default();
+        assert_eq!(opens(&main, &none), (true, false));
+        assert_eq!(opens(&local, &none), (false, false));
+        // A local main endpoint, and recommendations from the main key's
+        // host: it is borrowed.
+        assert_eq!(opens(&local, &main), (true, false));
+        assert_eq!(opens(&local, &settings(DECISION, false)), (false, false));
+        // The decision model's own key, only for its own host.
+        vault::save(&vault::decision_key_path(&dir), &key("d", DECISION), &pw).unwrap();
+        assert_eq!(opens(&main, &settings(DECISION, false)), (true, true));
+        assert_eq!(opens(&local, &main), (true, false));
     }
 
     #[test]
@@ -744,7 +893,7 @@ mod tests {
         let dir = temp_dir("keyless-flag");
         vault::save(
             &vault::key_path(&dir),
-            &secret("sk"),
+            &key("sk", MAIN),
             &secret("pw-pw-pw-pw"),
         )
         .unwrap();

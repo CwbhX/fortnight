@@ -110,6 +110,9 @@ pub trait Store {
 
     // ---- history ----
 
+    /// The time this store stamps what it writes with.
+    fn now(&self) -> Timestamp;
+
     /// Appends a log line stamped `at`, attached to `task_id` or
     /// free-standing. Errors with `TaskNotFound` if `task_id` is given and
     /// absent.
@@ -117,7 +120,7 @@ pub trait Store {
 
     /// `add_log_at` stamped now.
     fn add_log(&self, task_id: Option<TaskId>, text: &str) -> StoreResult<Event> {
-        self.add_log_at(task_id, text, Timestamp::now())
+        self.add_log_at(task_id, text, self.now())
     }
 
     /// Replaces log lines (a day's notes): deletes every log line in

@@ -38,7 +38,8 @@ impl Ready {
     }
 
     /// A message from the task dialog: a form edit, `Save` (add or save,
-    /// then close), `Delete` (move the task to Deleted) or `Close`.
+    /// then close; it stays open if the store refuses), `Delete` (move the
+    /// task to Deleted) or `Close`.
     pub(crate) fn dialog_message(&mut self, message: day::Message) -> Task<Message> {
         let today = self.today();
         let Some(dialog) = self.dialog.as_mut() else {
@@ -57,8 +58,9 @@ impl Ready {
                 let day = dialog.day.unwrap_or(today);
                 match dialog.form.new_task(day) {
                     Ok(new) => {
-                        self.dialog = None;
-                        self.add_task(new);
+                        if self.add_task(new) {
+                            self.dialog = None;
+                        }
                     }
                     Err(e) => dialog.form.error = Some(e),
                 }
@@ -70,9 +72,8 @@ impl Ready {
                 };
                 match dialog.form.apply(&task) {
                     Ok(updated) => {
-                        self.dialog = None;
-                        if updated != task {
-                            return self.day_action(day::Action::Update(updated));
+                        if updated == task || self.update_task(&updated) {
+                            self.dialog = None;
                         }
                     }
                     Err(e) => dialog.form.error = Some(e),

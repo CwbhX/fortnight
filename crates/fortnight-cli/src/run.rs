@@ -111,6 +111,11 @@ fn execute(cli: Cli, out: &mut dyn Write) -> CliResult<()> {
     let today = now.date();
     let create = matches!(cli.command, Command::Add { .. });
     let (store, dir) = open_store(cli.data_dir, create)?;
+    // With --today, what is written is stamped with that day too.
+    let store = match cli.today {
+        Some(_) => store.at(now.timestamp()),
+        None => store,
+    };
     let store: &dyn Store = &store;
     match cli.command {
         Command::Add { words } => commands::add(store, &words, today, out),

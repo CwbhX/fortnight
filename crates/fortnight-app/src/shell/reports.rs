@@ -198,7 +198,7 @@ impl Ready {
     /// needs (re)generating (`report_stale`), given its `versions`.
     fn freshness(&mut self, kind: ReportKind, week: WeekRef, versions: &[Report]) -> (bool, bool) {
         let (empty, digest) = self.facts(kind, week);
-        let stale = report_stale(
+        let stale = report::is_stale(
             kind,
             versions,
             &digest,
@@ -504,39 +504,6 @@ impl Ready {
     }
 }
 
-/// Whether a report needs (re)generating, from its `versions` (newest
-/// first) and the `digest` of its facts now. Judged against the newest
-/// `Ready` version: an edited one never needs it; otherwise it does when
-/// the newest attempt failed, or the ready version was built from other
-/// facts, an older plan prompt, or before the prompt was changed
-/// (`prompt_changed`). With no versions, it does unless `empty`.
-fn report_stale(
-    kind: ReportKind,
-    versions: &[Report],
-    digest: &str,
-    prompt_changed: Option<Timestamp>,
-    empty: bool,
-) -> bool {
-    let ready = versions.iter().find(|r| r.status == ReportStatus::Ready);
-    match ready {
-        Some(r) if r.edited_md.is_some() => false,
-        _ if versions
-            .first()
-            .is_some_and(|r| r.status == ReportStatus::Failed) =>
-        {
-            true
-        }
-        Some(r) => {
-            // Recommendations made with an older prompt (the weekly list
-            // before it became today's top three) are redone.
-            (kind == ReportKind::Plan && r.prompt_version < report::PROMPT_VERSION)
-                || r.digest_json != digest
-                || prompt_changed.is_some_and(|at| r.created_at < at)
-        }
-        None => !empty,
-    }
-}
-
 /// After `failures` failed attempts in a row, the last at `last_attempt`,
 /// whether to wait before the next: `RETRY_AFTER_MINUTES`, doubling with
 /// each further failure, up to `RETRY_MAX_MINUTES`.
@@ -563,60 +530,7 @@ fn keep_generation(scheduled: bool, week_start: Date, current: Date, shown: Date
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fortnight_core::domain::NewReport;
-    use fortnight_core::sqlite::SqliteStore;
     use jiff::civil::date;
-
-    fn report(status: ReportStatus, digest: &str) -> Report {
-        let store = SqliteStore::open_in_memory().unwrap();
-        store
-            .insert_report(NewReport {
-                kind: ReportKind::Summary,
-                week_start: date(2026, 11, 16),
-                status,
-                digest_json: digest.into(),
-                content_md: (status == ReportStatus::Ready).then(|| "text".into()),
-                model: Some("m".into()),
-                endpoint_host: None,
-                prompt_version: report::PROMPT_VERSION,
-                error: (status == ReportStatus::Failed).then(|| "down".into()),
-            })
-            .unwrap()
-    }
-
-    #[test]
-    fn a_failed_newest_attempt_is_stale_unless_edited() {
-        use ReportStatus::{Failed, Ready};
-        let stale = |versions: &[Report], empty| {
-            report_stale(ReportKind::Summary, versions, "d", None, empty)
-        };
-        // Nothing yet: wanted unless there is nothing to work from.
-        assert!(stale(&[], false));
-        assert!(!stale(&[], true));
-        // Ready from the same facts: up to date; other facts: stale.
-        assert!(!stale(&[report(Ready, "d")], false));
-        assert!(stale(&[report(Ready, "old")], false));
-        // A failure from the same facts doesn't count as up to date,
-        // with or without an earlier ready version.
-        assert!(stale(&[report(Failed, "d")], false));
-        assert!(stale(&[report(Failed, "d"), report(Ready, "d")], false));
-        // An older failure under a newer ready version is history.
-        assert!(!stale(&[report(Ready, "d"), report(Failed, "d")], false));
-        // An edited ready version still wins.
-        let mut edited = report(Ready, "old");
-        edited.edited_md = Some("mine".into());
-        assert!(!stale(&[report(Failed, "d"), edited], false));
-        // A prompt change after the ready version makes it stale.
-        let r = report(Ready, "d");
-        let later = r.created_at + SignedDuration::from_secs(1);
-        assert!(report_stale(
-            ReportKind::Summary,
-            &[r],
-            "d",
-            Some(later),
-            false
-        ));
-    }
 
     #[test]
     fn backoff_doubles_up_to_a_day() {

@@ -111,6 +111,52 @@ fn facts_work_without_an_llm_and_llm_commands_exit_2_when_unconfigured() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A server on this machine that answers one request with 401; `join` gives
+/// the request it got.
+fn one_request_server() -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let served = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 1024];
+        let n = stream.read(&mut request).unwrap();
+        let _ = stream.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        String::from_utf8_lossy(&request[..n]).into_owned()
+    });
+    (url, served)
+}
+
+/// A proxy must not see what goes to a server on this machine.
+#[test]
+fn a_local_endpoint_is_not_reached_through_a_proxy() {
+    let dir = temp_dir("proxy");
+    assert!(run(&dir, &["add", "something", "today"]).status.success());
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    proxy.set_nonblocking(true).unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let (url, served) = one_request_server();
+    let out = command(
+        &dir,
+        "2026-11-16",
+        &["plan", "--model", "m", "--base-url", &url],
+    )
+    .env("HTTP_PROXY", &proxy_url)
+    .env("http_proxy", &proxy_url)
+    .env("ALL_PROXY", &proxy_url)
+    .env_remove("NO_PROXY")
+    .env_remove("no_proxy")
+    .env("FORTNIGHT_LLM_API_KEY", "sk-local")
+    .output()
+    .unwrap();
+    assert!(proxy.accept().is_err(), "the proxy was asked");
+    assert!(stderr(&out).contains("API key"), "{}", stderr(&out));
+    assert!(served.join().unwrap().contains("sk-local"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn only_add_creates_the_data_folder() {
     let dir = temp_dir("missing");

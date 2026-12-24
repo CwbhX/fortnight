@@ -93,7 +93,7 @@ impl Task {
 
     /// The day the task is shown on in the Today, Week and Month tabs: its
     /// planned day. The deadline does not move it. `None` means "No date"
-    /// (the inbox). Every view and the load maths use this one rule.
+    /// (the inbox, shown on today's list while open). Every view and the load maths use this one rule.
     /// (Schema migration 3 copied the deadline into the planned day where
     /// that was empty, so older tasks stay where they were.)
     pub fn day(&self) -> Option<Date> {
@@ -105,16 +105,17 @@ impl Task {
         self.status.is_open() && self.due_on.is_some_and(|d| d < today)
     }
 
-    /// On today's list: open and planned for `today` or an earlier day
-    /// (carried over). The one rule for "today's list"; the report facts'
-    /// `on_today_list` and the Today tab's recommendations use it.
+    /// On today's list: open and planned for `today`, for an earlier day
+    /// (carried over) or for no day at all. The one rule for "today's list":
+    /// the Today tab, the report facts' `on_today_list`, the recommendations
+    /// and the CLI's `list --today` use it.
     ///
-    /// Overdue is a separate test (`is_overdue`): an overdue task is not on
-    /// the list by its deadline alone (it may be undated or planned later),
-    /// so "today's list or overdue" is `on_today_list(t) || is_overdue(t)`.
-    /// Done and deleted tasks are never on it.
+    /// Overdue is a separate test (`is_overdue`): an overdue task may be
+    /// planned for later, so "today's list or overdue" is
+    /// `on_today_list(t) || is_overdue(t)`. Done and deleted tasks are never
+    /// on it.
     pub fn on_today_list(&self, today: Date) -> bool {
-        self.status.is_open() && self.day().is_some_and(|d| d <= today)
+        self.status.is_open() && self.day().is_none_or(|d| d <= today)
     }
 }
 
@@ -632,7 +633,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn on_today_list_is_open_and_planned_by_today() {
+    fn on_today_list_is_open_and_planned_by_today_or_not_at_all() {
         let today = Date::constant(2026, 11, 18);
         let task = |status, planned: Option<Date>, due: Option<Date>| Task {
             status,
@@ -648,16 +649,17 @@ mod tests {
         assert!(task(Todo, wed, None).on_today_list(today));
         assert!(task(Doing, mon, None).on_today_list(today));
         assert!(task(Todo, mon, fri).on_today_list(today));
-        // Later, undated, or not open: not on it.
+        // With no planned day it is waiting there too.
+        assert!(task(Todo, None, None).on_today_list(today));
+        // Later, or not open: not on it.
         assert!(!task(Todo, fri, None).on_today_list(today));
-        assert!(!task(Todo, None, None).on_today_list(today));
+        assert!(!task(Done, None, None).on_today_list(today));
         assert!(!task(Done, wed, None).on_today_list(today));
         assert!(!task(Dropped, mon, None).on_today_list(today));
         // A passed deadline alone does not put it there; that is overdue.
-        let undated_overdue = task(Todo, None, mon);
-        assert!(!undated_overdue.on_today_list(today));
-        assert!(undated_overdue.is_overdue(today));
-        assert!(!task(Todo, fri, mon).on_today_list(today));
+        let overdue = task(Todo, fri, mon);
+        assert!(!overdue.on_today_list(today));
+        assert!(overdue.is_overdue(today));
     }
 
     #[test]

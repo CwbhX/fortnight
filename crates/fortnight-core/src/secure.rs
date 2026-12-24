@@ -3,8 +3,11 @@
 //!
 //! - Redirects are never followed: a redirect to another host would carry
 //!   the prompt, and for Anthropic the `x-api-key` header, with it.
+//! - Requests to this machine never go through a proxy (`HTTP_PROXY`), which
+//!   would hand it the prompt and the key in clear text.
 //! - The key is never sent over plain `http://` to a host that isn't this
 //!   machine.
+//! - A saved key only goes to the host it was saved for (`api_key`).
 //! - Error text from the endpoint is scrubbed of the key before it reaches
 //!   the UI, the database or an export.
 
@@ -12,10 +15,12 @@ use crate::domain::LlmSettings;
 use crate::llm::{LlmConfig, LlmError};
 use secrecy::{ExposeSecret, SecretString};
 
-/// A reqwest client builder with redirects disabled. A 3xx reply then
-/// surfaces as an HTTP error.
-pub(crate) fn client_builder() -> reqwest::ClientBuilder {
-    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+/// A reqwest client builder with redirects disabled (a 3xx reply then
+/// surfaces as an HTTP error), and, for endpoints on this machine
+/// (`local`), without the environment's or the system's proxy.
+pub(crate) fn client_builder(local: bool) -> reqwest::ClientBuilder {
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if local { builder.no_proxy() } else { builder }
 }
 
 /// Refuses a configuration that would send the key in clear text over the

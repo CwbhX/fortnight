@@ -6,7 +6,7 @@ use crate::args::ListArgs;
 use crate::error::{CliError, CliResult, ErrorKind};
 use crate::llm_setup::LlmHandle;
 use fortnight_core::domain::{
-    Report, ReportKey, ReportKind, ReportStatus, Settings, Task, TaskId, TaskStatus, WeekRef,
+    Report, ReportKind, ReportStatus, Settings, Task, TaskId, TaskStatus, WeekRef,
 };
 use fortnight_core::export::{self, ExportFormat};
 use fortnight_core::llm::{ChatEvent, ChatResponse, LlmError};
@@ -79,9 +79,9 @@ pub fn add(store: &dyn Store, words: &[String], today: Date, out: &mut dyn Write
 
 /// The tasks `list` shows, in order: overdue first (by deadline), then by
 /// planned day, then undated. Within a day, higher priority first, then
-/// manual order. `--today` is the Today tab's list (planned for today or
-/// carried over) plus overdue tasks; with `--all` it adds the tasks closed
-/// that were planned for today.
+/// manual order. `--today` is the Today tab's list (planned for today,
+/// carried over or with no planned day) plus overdue tasks; with `--all` it
+/// adds the tasks closed that were planned for today.
 pub fn select_tasks(
     tasks: &[Task],
     opts: &ListArgs,
@@ -294,8 +294,8 @@ pub fn resolve_week(
 }
 
 /// The request for this report, or `None` when its facts are empty
-/// (nothing to summarise or recommend: the app's rule), so the model isn't
-/// called and nothing is stored.
+/// (nothing to summarise or recommend), so the model isn't called and
+/// nothing is stored.
 fn prepare(
     store: &dyn Store,
     kind: ReportKind,
@@ -462,8 +462,11 @@ pub async fn report_command(
 }
 
 /// `run-due`: generates whatever is due (`week::due_reports`: the week's
-/// summary, from 16:00 on its last working day). Prints one line per
-/// report. A due report with nothing in it is skipped, as the app does.
+/// summary, from 16:00 on its last working day) and isn't up to date
+/// (`report::is_stale`): made for the first time, or again when its tasks
+/// have changed or the last attempt failed, but never over an edited one.
+/// Prints one line per report. A due report with nothing in it is skipped.
+/// All as the app does.
 /// `make_client`'s argument says whether a recommendations report is to be
 /// made (none is scheduled now, so always `false`).
 pub async fn run_due(
@@ -473,26 +476,33 @@ pub async fn run_due(
     out: &mut dyn Write,
 ) -> CliResult<()> {
     let settings = store.load_settings()?;
-    let existing = store.ready_report_keys()?;
-    let jobs = week::due_reports(now, &settings.schedule, &existing);
-    if jobs.is_empty() {
-        writeln!(out, "Nothing is due.")?;
-        return Ok(());
-    }
+    let stale = |job: &week::ReportJob, prepared: &Prepared| -> CliResult<bool> {
+        let versions = store.list_reports(job.kind, job.week.start)?;
+        let digest = &prepared.digest_json;
+        Ok(report::is_stale(job.kind, &versions, digest, None, false))
+    };
     let mut work = Vec::new();
-    for job in jobs {
+    let mut skipped = false;
+    for job in week::due_reports(now, &settings.schedule, &[]) {
         match prepare(store, job.kind, job.week, now, &settings)? {
-            Some(prepared) => work.push((job, prepared)),
-            None => writeln!(
-                out,
-                "{} {}: {}",
-                job.kind.as_str(),
-                job.week.start,
-                nothing_to(job.kind)
-            )?,
+            Some(prepared) if stale(&job, &prepared)? => work.push((job, prepared)),
+            Some(_) => {}
+            None => {
+                skipped = true;
+                writeln!(
+                    out,
+                    "{} {}: {}",
+                    job.kind.as_str(),
+                    job.week.start,
+                    nothing_to(job.kind)
+                )?
+            }
         }
     }
     if work.is_empty() {
+        if !skipped {
+            writeln!(out, "Nothing is due.")?;
+        }
         return Ok(());
     }
     let uses_decision = work.iter().any(|(job, _)| job.kind == ReportKind::Plan);
@@ -514,11 +524,7 @@ pub async fn run_due(
     let mut failed = 0;
     for (job, prepared) in work {
         // The app may have generated it meanwhile.
-        let key = ReportKey {
-            kind: job.kind,
-            week_start: job.week.start,
-        };
-        if store.ready_report_keys()?.contains(&key) {
+        if !stale(&job, &prepared)? {
             writeln!(
                 out,
                 "{} {}: already ready",

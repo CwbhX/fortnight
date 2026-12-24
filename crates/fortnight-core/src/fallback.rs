@@ -16,12 +16,8 @@
 //! which endpoint answered (`used_fallback`), e.g. to record the host;
 //! `PlanRoute` does that bookkeeping for recommended tasks.
 
-use crate::domain::LlmSettings;
-use crate::llm::{
-    BoxFuture, BoxStream, ChatEvent, ChatRequest, ChatResponse, LlmClient, LlmConfig, LlmError,
-};
+use crate::llm::{BoxFuture, BoxStream, ChatEvent, ChatRequest, ChatResponse, LlmClient, LlmError};
 use futures_util::StreamExt;
-use secrecy::SecretString;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -32,32 +28,6 @@ use std::time::Duration;
 /// A primary on this machine gets `LOCAL_TIMEOUT` instead (see
 /// `PlanRoute::new`): a local reasoning model sends nothing while it thinks.
 pub const PRIMARY_FIRST_ITEM_DEADLINE: Duration = Duration::from_secs(120);
-
-/// The config for the decision endpoint. A keyless one gets no key. It
-/// uses its own key (`decision_key`, from `vault::decision_key_path`) when
-/// there is one. Otherwise it borrows `main_key` only when it is on the
-/// same host as `main`, so a key never goes to a provider it wasn't saved
-/// for.
-pub fn decision_config(
-    decision: &LlmSettings,
-    main: &LlmSettings,
-    main_key: Option<SecretString>,
-    decision_key: Option<SecretString>,
-) -> LlmConfig {
-    let config = |llm: &LlmSettings, api_key| LlmConfig::from_settings(llm, api_key);
-    if decision.keyless {
-        return config(decision, None);
-    }
-    if decision_key.is_some() {
-        return config(decision, decision_key);
-    }
-    let main_host = config(main, None).endpoint_host();
-    let mut out = config(decision, None);
-    if main_host.is_some() && out.endpoint_host() == main_host {
-        out.api_key = main_key;
-    }
-    out
-}
 
 pub struct FallbackClient {
     primary: Arc<dyn LlmClient>,
@@ -298,55 +268,6 @@ mod tests {
         Arc::new(Scripted {
             items: vec![Err(LlmError::Connection("refused".into()))],
         })
-    }
-
-    #[test]
-    fn decision_gets_the_key_only_on_the_main_host() {
-        use crate::domain::Protocol;
-        let llm = |url: &str| LlmSettings {
-            protocol: Protocol::OpenAi,
-            base_url: url.into(),
-            model: "m".into(),
-            keyless: false,
-        };
-        use secrecy::ExposeSecret;
-        let key = |k: &str| Some(SecretString::from(k.to_string()));
-        let main = llm("https://api.openai.com/v1");
-        let same = decision_config(
-            &llm(" https://api.openai.com/v1 "),
-            &main,
-            key("sk-1"),
-            None,
-        );
-        assert_eq!(same.api_key.unwrap().expose_secret(), "sk-1");
-        assert_eq!(same.base_url, "https://api.openai.com/v1");
-        let other = decision_config(
-            &llm("https://api.deepseek.com/v1"),
-            &main,
-            key("sk-1"),
-            None,
-        );
-        assert!(other.api_key.is_none());
-        let local = decision_config(&llm("http://localhost:11434/v1"), &main, key("sk-1"), None);
-        assert!(local.api_key.is_none());
-        let unset = decision_config(&llm(""), &llm(""), key("sk-1"), None);
-        assert!(unset.api_key.is_none());
-        // Its own key wins, on any host.
-        let own = decision_config(
-            &llm("https://api.deepseek.com/v1"),
-            &main,
-            key("sk-1"),
-            key("ds-2"),
-        );
-        assert_eq!(own.api_key.unwrap().expose_secret(), "ds-2");
-        // A keyless endpoint gets no key, even its own or on the main host.
-        let mut lan = llm("https://api.openai.com/v1");
-        lan.keyless = true;
-        assert!(
-            decision_config(&lan, &main, key("sk-1"), key("ds-2"))
-                .api_key
-                .is_none()
-        );
     }
 
     #[tokio::test]

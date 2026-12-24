@@ -67,9 +67,9 @@ pub struct ListArgs {
     /// Include done and dropped tasks.
     #[arg(long)]
     pub all: bool,
-    /// Only the Today list (tasks planned for today or carried over from
-    /// earlier days) and overdue tasks. With --all, also today's closed
-    /// tasks.
+    /// Only the Today list (tasks planned for today, carried over from
+    /// earlier days, or with no planned day) and overdue tasks. With --all,
+    /// also today's closed tasks.
     #[arg(long)]
     pub today: bool,
     /// Only overdue tasks and tasks for this week.

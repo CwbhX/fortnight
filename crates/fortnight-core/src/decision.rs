@@ -332,18 +332,7 @@ fn plan_question(user: &str, model: &str) -> Option<Ask> {
         serde_json::from_str(user.get(start..end)?.trim()).ok()?;
 
     let mut candidates: Vec<Candidate> = Vec::new();
-    for task in facts
-        .overdue
-        .iter()
-        .chain(&facts.due_this_week)
-        .chain(&facts.due_soon)
-        .chain(&facts.undated)
-    {
-        // Only the tasks on today's list (carried-over ones too), and
-        // overdue ones until done.
-        if !task.on_today_list && !task.overdue {
-            continue;
-        }
+    for task in facts.candidates() {
         if candidates.len() < MAX_OPTIONS && candidates.iter().all(|c| c.id != task.id) {
             candidates.push(candidate(task));
         }
@@ -440,7 +429,15 @@ fn candidate(task: &crate::report::PlanTask) -> Candidate {
         parts.push("no deadline".into());
     }
     if task.on_today_list {
-        parts.push("planned for today".into());
+        let planned = task.planned_for.is_some();
+        parts.push(
+            if planned {
+                "planned for today"
+            } else {
+                "not planned"
+            }
+            .into(),
+        );
     } else if let Some(day) = task.planned_weekday {
         parts.push(format!("planned for {day}"));
     }
@@ -459,7 +456,7 @@ fn candidate(task: &crate::report::PlanTask) -> Candidate {
         (p, Some(deadline)) if p >= 2 => format!("high priority, {deadline}"),
         (p, None) if p >= 2 => "high priority".into(),
         (_, Some(deadline)) => deadline,
-        _ if task.on_today_list => "planned for today".into(),
+        _ if task.on_today_list && task.planned_for.is_some() => "planned for today".into(),
         _ => "no deadline".into(),
     };
     Candidate {
@@ -568,10 +565,43 @@ mod tests {
         }
     }
 
-    /// A real recommended-tasks request for Monday 16 Nov 2026.
+    /// A real recommended-tasks request for Monday 16 Nov 2026, overdue
+    /// tasks included.
     fn plan_request(tasks: &[Task]) -> ChatRequest {
+        plan_request_with(tasks, true)
+    }
+
+    fn plan_request_with(tasks: &[Task], recommend_overdue: bool) -> ChatRequest {
         let today = date(2026, 11, 16);
-        prepare_plan(tasks, &[], WeekRef::new(today), today, &Settings::default()).request
+        let settings = Settings {
+            recommend_overdue,
+            ..Settings::default()
+        };
+        prepare_plan(tasks, &[], WeekRef::new(today), today, &settings).request
+    }
+
+    /// With `Settings::recommend_overdue` off, overdue tasks take no place
+    /// that the app would then leave empty.
+    #[test]
+    fn overdue_tasks_are_offered_only_if_wanted() {
+        let mut tasks: Vec<Task> = (1..=3)
+            .map(|id| task(id, "Late", Some(date(2026, 11, 12))))
+            .collect();
+        tasks.push(task(4, "Today's", None));
+        tasks.push(task(5, "No day", None));
+        tasks[4].planned_for = None;
+        let offered = |tasks: &[Task], overdue| match plan_question(
+            &plan_request_with(tasks, overdue).user,
+            "m",
+        )
+        .unwrap()
+        {
+            Ask::Question { candidates, .. } => candidates.iter().map(|c| c.id).collect(),
+            Ask::Answer(_) => Vec::new(),
+        };
+        assert_eq!(offered(&tasks, true), [1, 2, 3, 4, 5]);
+        assert_eq!(offered(&tasks, false), [4, 5]);
+        assert!(offered(&tasks[..3], false).is_empty());
     }
 
     #[tokio::test]

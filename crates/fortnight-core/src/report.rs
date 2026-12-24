@@ -48,10 +48,11 @@ pub use summary::{
 use crate::domain::{NewReport, Report, ReportKind, ReportStatus, WeekRef};
 use crate::llm::{ChatRequest, ChatResponse, LlmError};
 use crate::store::{Store, StoreResult};
+use jiff::Timestamp;
 use serde::Serialize;
 
 /// Bump when a prompt changes.
-pub const PROMPT_VERSION: i64 = 10;
+pub const PROMPT_VERSION: i64 = 11;
 
 /// Everything needed to call the model and store the result.
 #[derive(Debug, Clone, PartialEq)]
@@ -109,6 +110,40 @@ pub fn finish(
     Ok(report)
 }
 
+/// Whether a report needs (re)generating, from its `versions` (newest
+/// first) and the `digest` of its facts now. Judged against the newest
+/// `Ready` version: an edited one never needs it; otherwise it does when
+/// the newest attempt failed, or the ready version was built from other
+/// facts, an older plan prompt, or before the prompt was changed
+/// (`prompt_changed`, if known). With no ready version, it does unless
+/// `empty`: there is nothing to report on.
+pub fn is_stale(
+    kind: ReportKind,
+    versions: &[Report],
+    digest: &str,
+    prompt_changed: Option<Timestamp>,
+    empty: bool,
+) -> bool {
+    let ready = versions.iter().find(|r| r.status == ReportStatus::Ready);
+    match ready {
+        Some(r) if r.edited_md.is_some() => false,
+        _ if versions
+            .first()
+            .is_some_and(|r| r.status == ReportStatus::Failed) =>
+        {
+            true
+        }
+        Some(r) => {
+            // Recommendations made with an older prompt (the weekly list
+            // before it became today's top three) are redone.
+            (kind == ReportKind::Plan && r.prompt_version < PROMPT_VERSION)
+                || r.digest_json != digest
+                || prompt_changed.is_some_and(|at| r.created_at < at)
+        }
+        None => !empty,
+    }
+}
+
 /// The row `finish` stores.
 fn report_row(
     prepared: Prepared,
@@ -123,6 +158,9 @@ fn report_row(
         request: _,
     } = prepared;
     let result = match result {
+        Ok(resp) if resp.text.trim().is_empty() => {
+            Err(LlmError::Malformed("the reply was empty".into()))
+        }
         Ok(resp) if kind == ReportKind::Plan && parse_recommendations(&resp.text).is_none() => Err(
             LlmError::Malformed("the reply holds no recommended tasks".into()),
         ),
@@ -378,7 +416,6 @@ mod tests {
         assert_eq!(r.model.as_deref(), Some("reported"));
         assert_eq!(r.endpoint_host.as_deref(), Some("localhost:11434"));
         assert_eq!(r.prompt_version, PROMPT_VERSION);
-        assert_eq!(r.prompt_version, 10);
         assert_eq!(r.error, None);
         assert_eq!(r.digest_json, digest);
     }
@@ -437,8 +474,7 @@ mod tests {
 
     #[test]
     fn finish_stores_and_prunes_old_versions() {
-        use crate::sqlite::SqliteStore;
-        let store = SqliteStore::open_in_memory().unwrap();
+        let store = crate::sqlite::SqliteStore::open_in_memory().unwrap();
         let week = plan_week();
         for i in 0..KEEP_VERSIONS + 5 {
             let text = format!(r#"{{"tasks":[{{"id":{i}}}]}}"#);
@@ -460,5 +496,74 @@ mod tests {
                 .len(),
             KEEP_VERSIONS
         );
+    }
+
+    // --- freshness --------------------------------------------------------
+
+    fn report(status: ReportStatus, digest: &str) -> Report {
+        let store = crate::sqlite::SqliteStore::open_in_memory().unwrap();
+        store
+            .insert_report(NewReport {
+                kind: ReportKind::Summary,
+                week_start: date(2026, 11, 16),
+                status,
+                digest_json: digest.into(),
+                content_md: (status == ReportStatus::Ready).then(|| "text".into()),
+                model: Some("m".into()),
+                endpoint_host: None,
+                prompt_version: PROMPT_VERSION,
+                error: (status == ReportStatus::Failed).then(|| "down".into()),
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failed_newest_attempt_is_stale_unless_edited() {
+        use ReportStatus::{Failed, Ready};
+        let stale =
+            |versions: &[Report], empty| is_stale(ReportKind::Summary, versions, "d", None, empty);
+        // Nothing yet: wanted unless there is nothing to work from.
+        assert!(stale(&[], false));
+        assert!(!stale(&[], true));
+        // Ready from the same facts: up to date; other facts: stale.
+        assert!(!stale(&[report(Ready, "d")], false));
+        assert!(stale(&[report(Ready, "old")], false));
+        // A failure from the same facts doesn't count as up to date,
+        // with or without an earlier ready version.
+        assert!(stale(&[report(Failed, "d")], false));
+        assert!(stale(&[report(Failed, "d"), report(Ready, "d")], false));
+        // An older failure under a newer ready version is history.
+        assert!(!stale(&[report(Ready, "d"), report(Failed, "d")], false));
+        // An edited ready version still wins.
+        let mut edited = report(Ready, "old");
+        edited.edited_md = Some("mine".into());
+        assert!(!stale(&[report(Failed, "d"), edited], false));
+        // A prompt change after the ready version makes it stale.
+        let r = report(Ready, "d");
+        let later = r.created_at + jiff::SignedDuration::from_secs(1);
+        assert!(is_stale(ReportKind::Summary, &[r], "d", Some(later), false));
+    }
+
+    #[test]
+    fn an_empty_reply_is_a_failure() {
+        let store = crate::sqlite::SqliteStore::open_in_memory().unwrap();
+        for text in ["", " \n\t"] {
+            let prepared = prepare_summary(
+                &summary_fixture(),
+                &summary_events(),
+                WeekRef::new(date(2026, 11, 9)),
+                date(2026, 11, 13),
+                &TimeZone::UTC,
+                &Settings::default(),
+            );
+            let reply = ChatResponse {
+                text: text.into(),
+                model: "m".into(),
+            };
+            let r = finish(&store, prepared, Ok(reply), "m", None).unwrap();
+            assert_eq!(r.status, ReportStatus::Failed);
+            assert_eq!(r.content_md, None);
+            assert!(r.error.unwrap().contains("empty"));
+        }
     }
 }

@@ -29,10 +29,11 @@ pub(crate) const DEFAULT_BACKOFF: Duration = Duration::from_millis(500);
 /// Error bodies are cut to this many characters (after the key is redacted).
 pub(crate) const MAX_ERROR_BODY_CHARS: usize = 500;
 
-/// The shared reqwest client, so every LLM client built on a thread shares
+/// The shared reqwest client for endpoints on this machine (`local`) or
+/// elsewhere (`secure::client_builder` sets them up differently), so every LLM client built on a thread shares
 /// one connection pool (and TLS setup) instead of paying a new handshake
 /// per request. In the app every client is built on the UI thread, and the
-/// CLI runs on one thread, so each has a single client.
+/// CLI runs on one thread, so each has a single one.
 ///
 /// It is shared per thread, not per process, because a pooled connection is
 /// driven by the tokio runtime that opened it: threads that each run their
@@ -43,15 +44,17 @@ pub(crate) const MAX_ERROR_BODY_CHARS: usize = 500;
 /// It has no overall timeout: each request sets its own, and streams bound
 /// their gaps with tokio. Redirects are never followed
 /// (`secure::client_builder`).
-pub(crate) fn shared_client() -> Result<reqwest::Client, LlmError> {
+pub(crate) fn shared_client(local: bool) -> Result<reqwest::Client, LlmError> {
     thread_local! {
-        static CLIENT: RefCell<Option<reqwest::Client>> = const { RefCell::new(None) };
+        static CLIENTS: [RefCell<Option<reqwest::Client>>; 2] =
+            const { [RefCell::new(None), RefCell::new(None)] };
     }
-    CLIENT.with(|cell| {
+    CLIENTS.with(|cells| {
+        let cell = &cells[usize::from(local)];
         if let Some(client) = cell.borrow().as_ref() {
             return Ok(client.clone());
         }
-        let client = crate::secure::client_builder()
+        let client = crate::secure::client_builder(local)
             .connect_timeout(CONNECT_TIMEOUT)
             .build()
             .map_err(|e| LlmError::Connection(error_chain(&e.without_url())))?;
@@ -67,12 +70,13 @@ pub(crate) fn prepare(config: &LlmConfig) -> Result<(reqwest::Client, Duration),
         return Err(LlmError::NotConfigured);
     }
     crate::secure::check_key_transport(config)?;
-    let timeout = if crate::secure::is_local_endpoint(&config.base_url) {
+    let local = crate::secure::is_local_endpoint(&config.base_url);
+    let timeout = if local {
         LOCAL_TIMEOUT
     } else {
         DEFAULT_TIMEOUT
     };
-    Ok((shared_client()?, timeout))
+    Ok((shared_client(local)?, timeout))
 }
 
 /// Adds the fields every client's `Debug` shows: the host only (the full

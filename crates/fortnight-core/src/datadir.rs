@@ -103,18 +103,30 @@ pub struct LockInfo {
     pub since: jiff::Timestamp,
 }
 
-/// The held lock. Dropping it removes the lock file (if it is still ours).
+/// The held lock. Dropping it removes the lock file (if it is still ours),
+/// or gives it back to the other running copy it was taken from.
 #[derive(Debug)]
 pub struct DataLock {
     path: PathBuf,
     /// What we wrote, to recognise our own file on drop.
     info: LockInfo,
+    /// The lock it replaced: another copy of the app on this machine.
+    replaced: Option<LockInfo>,
 }
 
 impl Drop for DataLock {
     fn drop(&mut self) {
         // Another instance may have taken over: only remove what is ours.
-        if read_file(&self.path).as_ref() == Some(&self.info) {
+        if read_file(&self.path).as_ref() != Some(&self.info) {
+            return;
+        }
+        // The other copy may still be running, and the folder still in use.
+        let theirs = self
+            .replaced
+            .take()
+            .filter(|other| process_running(other.pid));
+        let restored = theirs.is_some_and(|other| replace_file(&self.path, &other).is_ok());
+        if !restored {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -142,6 +154,19 @@ pub fn host_name() -> String {
         .filter(|o| o.status.success())
         .and_then(|o| clean(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_else(|| "unknown".into())
+}
+
+/// Writes `info` beside the lock file at `path`, then renames it into place,
+/// so readers never see half a file.
+fn replace_file(path: &Path, info: &LockInfo) -> std::io::Result<()> {
+    // Unique per call, so two acquires in one process cannot collide.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(".fortnight.lock.{}.{n}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(info)?)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Parses a lock file; `None` if missing or not valid.
@@ -217,12 +242,6 @@ pub fn acquire_lock(dir: &Path) -> Result<(DataLock, Option<LockInfo>), DataDirE
         path: dir.to_path_buf(),
         reason: e.to_string(),
     };
-    let to_json = |info: &LockInfo| {
-        serde_json::to_string_pretty(info).map_err(|e| DataDirError::NotWritable {
-            path: dir.to_path_buf(),
-            reason: e.to_string(),
-        })
-    };
 
     let fresh = LockInfo {
         host: host.clone(),
@@ -238,17 +257,21 @@ pub fn acquire_lock(dir: &Path) -> Result<(DataLock, Option<LockInfo>), DataDirE
         .open(&path)
     {
         use std::io::Write as _;
-        let written = to_json(&fresh).and_then(|json| {
-            file.write_all(json.as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(not_writable)
-        });
+        let written = serde_json::to_string_pretty(&fresh)
+            .map_err(std::io::Error::from)
+            .and_then(|json| file.write_all(json.as_bytes()))
+            .and_then(|()| file.sync_all());
         if let Err(e) = written {
             drop(file);
             let _ = std::fs::remove_file(&path);
-            return Err(e);
+            return Err(not_writable(e));
         }
-        return Ok((DataLock { path, info: fresh }, None));
+        let lock = DataLock {
+            path,
+            info: fresh,
+            replaced: None,
+        };
+        return Ok((lock, None));
     }
 
     let previous = match path.try_exists() {
@@ -271,18 +294,16 @@ pub fn acquire_lock(dir: &Path) -> Result<(DataLock, Option<LockInfo>), DataDirE
         since = prev.since + jiff::SignedDuration::from_nanos(1);
     }
     let info = LockInfo { host, pid, since };
-    let json = to_json(&info)?;
-    // Write beside the target, then rename, so readers never see half a file.
-    // Unique per call, so two acquires in one process cannot collide.
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dir.join(format!(".fortnight.lock.{pid}.{n}.tmp"));
-    std::fs::write(&tmp, json).map_err(not_writable)?;
-    if let Err(e) = std::fs::rename(&tmp, &path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(not_writable(e));
-    }
-    Ok((DataLock { path, info }, previous))
+    replace_file(&path, &info).map_err(not_writable)?;
+    let replaced = previous
+        .clone()
+        .filter(|p| p.pid != pid && same_host(&p.host, &info.host));
+    let lock = DataLock {
+        path,
+        info,
+        replaced,
+    };
+    Ok((lock, previous))
 }
 
 /// What the lock file says, if there is one.
@@ -488,9 +509,15 @@ mod tests {
         write(live.id());
         let (lock, previous) = acquire_lock(&dir).unwrap();
         assert_eq!(previous.map(|p| p.pid), Some(live.id()));
+        // Quitting gives the lock back to it while it runs...
+        drop(lock);
+        assert_eq!(read_lock(&dir).map(|l| l.pid), Some(live.id()));
+        let (lock, _) = acquire_lock(&dir).unwrap();
         let _ = live.kill();
         let _ = live.wait();
+        // ...and not once it has gone.
         drop(lock);
+        assert!(!lock_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

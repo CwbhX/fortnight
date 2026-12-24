@@ -126,7 +126,7 @@ If an API key is set, it is stored only in encrypted form, in `fortnight-data/ll
 **Encryption**
 - The password is stretched with Argon2id (per-file random salt) into a 256-bit key.
 - The API key is sealed with XChaCha20-Poly1305 under a random nonce.
-- The file holds a format version, the Argon2 parameters, the salt, the nonce and the ciphertext. The header is authenticated, so tampering with the parameters fails the unlock.
+- The file holds a format version, the Argon2 parameters, the salt, the nonce, the host the key is for and the ciphertext. All but the ciphertext is readable and authenticated, so tampering with it fails the unlock. The key is only ever sent to that host.
 - The password itself is never stored. A wrong password is detected by the authentication check failing.
 - Writes are atomic (temporary file, then rename), so a pulled drive cannot leave a half-written key.
 

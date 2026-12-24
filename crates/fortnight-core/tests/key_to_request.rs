@@ -1,7 +1,9 @@
 //! The chain the app runs once the user unlocks: key file → unlock →
 //! OpenAI-compatible client → request with `Authorization: Bearer <key>`.
 
-use fortnight_core::llm::{ChatRequest, LlmClient, LlmConfig};
+use fortnight_core::api_key::{ApiKey, main_config};
+use fortnight_core::domain::{LlmSettings, Protocol};
+use fortnight_core::llm::{ChatRequest, LlmClient};
 use fortnight_core::openai::OpenAiClient;
 use fortnight_core::vault;
 use secrecy::SecretString;
@@ -33,11 +35,12 @@ impl Drop for TempDir {
 
 #[tokio::test]
 async fn unlocked_key_is_sent_as_bearer_token() {
+    let server = MockServer::start().await;
     let dir = TempDir::new();
     let file = vault::key_path(&dir.0);
     vault::save(
         &file,
-        &SecretString::from("sk-test-key".to_string()),
+        &ApiKey::for_url(SecretString::from("sk-test-key"), &server.uri()),
         &SecretString::from("correct horse".to_string()),
     )
     .unwrap();
@@ -45,7 +48,6 @@ async fn unlocked_key_is_sent_as_bearer_token() {
     let key = vault::unlock(&file, &SecretString::from("correct horse".to_string())).unwrap();
     drop(dir);
 
-    let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/chat/completions"))
         .and(bearer_token("sk-test-key"))
@@ -57,12 +59,13 @@ async fn unlocked_key_is_sent_as_bearer_token() {
         .mount(&server)
         .await;
 
-    let client = OpenAiClient::new(LlmConfig {
+    let llm = LlmSettings {
+        protocol: Protocol::OpenAi,
         base_url: format!("{}/v1/", server.uri()),
         model: "m".into(),
-        api_key: Some(key),
-    })
-    .unwrap();
+        keyless: false,
+    };
+    let client = OpenAiClient::new(main_config(&llm, Some(&key))).unwrap();
     let reply = client.chat(ChatRequest::test()).await.unwrap();
     assert_eq!(reply.text, "OK");
 }
