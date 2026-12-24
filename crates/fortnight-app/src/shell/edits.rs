@@ -431,16 +431,11 @@ impl Ready {
         if let Some(task) = self.task(id).cloned() {
             // Undo puts the old position back too.
             let undo = self.snapshot(id, false);
-            let mut result = Ok(());
-            if task.day() != Some(day) {
-                // Dropping on a day plans it there; the
-                // deadline stays as it is.
-                result = self.store.update_task(&CoreTask {
-                    planned_for: Some(day),
-                    ..task
-                });
-            }
-            let result = result.and_then(|()| self.store.set_positions(positions));
+            let result = if task.day() == Some(day) {
+                self.store.set_positions(positions)
+            } else {
+                self.store.move_to_day(id, day, positions)
+            };
             match result {
                 Ok(()) => {
                     if let Some(undo) = undo {

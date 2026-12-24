@@ -99,6 +99,7 @@ use super::panel::{self, load_line, load_view};
 use super::rich_editor::rich_editor;
 use super::rich_notes;
 use super::task_form::{EditForm, field, form_fields, open_form};
+use crate::follow::follow_caret;
 use crate::inert::inert;
 use crate::{motion, theme};
 
@@ -1307,7 +1308,7 @@ impl<'a> DayPage<'a> {
         if self.drag.is_some() {
             area = area.on_move(Message::Moved);
         }
-        scrollable(area).width(Fill).height(Fill).into()
+        follow_caret(scrollable(area).width(Fill).height(Fill)).into()
     }
 
     /// The open or recently-closed form for `id`, if any (and whether it is

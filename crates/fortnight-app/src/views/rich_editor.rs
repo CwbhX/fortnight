@@ -17,6 +17,10 @@
 //! (which opens `⌘K`'s prompt). `Escape` closes the popup, or else leaves
 //! the editor.
 //!
+//! The editor is as tall as its text and doesn't scroll. When its caret
+//! moves it says so, for the page around it to scroll
+//! ([`follow_caret`](crate::follow::follow_caret)).
+//!
 //! The widget works with iced's own renderer only, whose paragraphs are
 //! cosmic-text buffers.
 
@@ -42,6 +46,7 @@ use iced::{
 };
 
 use super::rich_notes::{Action, Block, Command, Content, List, Motion, Pos, Style, href};
+use crate::follow::CaretMoved;
 use crate::theme;
 
 /// The indentation of one level.
@@ -278,6 +283,15 @@ struct State {
     /// What an input method is composing (an accent, Japanese), not yet
     /// typed: iced shows it at the caret.
     preedit: Option<input_method::Preedit>,
+    /// The content's id, its version and the caret as last drawn with the
+    /// focus.
+    seen: Option<(u64, u64, Pos)>,
+    /// The caret moved, for the page to follow it.
+    caret_moved: CaretMoved,
+    /// The next move isn't one to follow: a click or a drag (the caret goes
+    /// under the pointer, and the text must not slide away from it) or
+    /// Select All.
+    stay: bool,
 }
 
 /// The popup over a link clicked without `Ctrl`/`⌘`: Open or Edit.
@@ -657,6 +671,19 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for RichEditor<'_, Message>
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
+                let content = self.content;
+                let new = state
+                    .focus
+                    .as_ref()
+                    .map(|_| (content.id(), content.version(), content.cursor()));
+                let old = std::mem::replace(&mut state.seen, new);
+                let stay = std::mem::take(&mut state.stay);
+                if let (Some(old), Some(new)) = (old, new)
+                    && old.0 == new.0
+                    && old != new
+                {
+                    state.caret_moved.0 = !stay;
+                }
                 let ime = match &mut state.focus {
                     Some(f) if f.window_focused => {
                         f.now = *now;
@@ -738,6 +765,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for RichEditor<'_, Message>
                     mouse::click::Kind::Triple => Action::SelectBlock(at),
                 };
                 state.last_click = Some(click);
+                state.stay = true;
                 state.focus = Some(Focus::now());
                 publish(shell, action);
                 shell.capture_event();
@@ -751,6 +779,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for RichEditor<'_, Message>
                         shell.request_redraw();
                     }
                     let at = state.hit(local(pos));
+                    state.stay = true;
                     publish(shell, Action::MoveTo { at, select: true });
                 }
             }
@@ -833,6 +862,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for RichEditor<'_, Message>
                         }
                         (Some('a'), _) if cmd => {
                             actions.push(Action::SelectAll);
+                            state.stay = true;
                             handled = true;
                         }
                         (Some('b'), false) => {
@@ -1181,6 +1211,13 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for RichEditor<'_, Message>
     ) {
         let state = tree.state.downcast_mut::<State>();
         operation.focusable(self.id.as_ref(), layout.bounds(), state);
+        let text = layout.bounds().shrink(self.padding);
+        let (caret, height) = state.caret(self.content.cursor(), self.size);
+        let caret = Rectangle::new(
+            Point::new(text.x + caret.x, text.y + caret.y),
+            Size::new(1.0, height),
+        );
+        operation.custom(self.id.as_ref(), caret, &mut state.caret_moved);
     }
 }
 
@@ -1641,5 +1678,193 @@ mod tests {
         stage.send(compose(), Point::ORIGIN);
         assert!(stage.escape());
         assert!(stage.state().preedit.is_none());
+    }
+
+    /// A low window of 300 by 100 with the editor in a page that follows its
+    /// caret, under `HEAD` of something else. Everything here is a real
+    /// widget; frames come after each event, as in the app.
+    struct Page {
+        content: Content,
+        tree: widget::Tree,
+        renderer: iced::Renderer,
+    }
+
+    const HEAD: f32 = 150.0;
+    const LOW: Size = Size::new(300.0, 100.0);
+
+    impl Page {
+        fn new(md: &str) -> Self {
+            let Stage {
+                content, renderer, ..
+            } = Stage::new(md);
+            let tree = widget::Tree::new(Self::view(&content));
+            let mut page = Page {
+                content,
+                tree,
+                renderer,
+            };
+            page.editor().focus = Some(Focus::now());
+            page.frame();
+            page
+        }
+
+        fn view(content: &Content) -> Element<'_, Action> {
+            use iced::widget::{Space, column, scrollable};
+            let page = column![
+                Space::new().height(HEAD),
+                rich_editor(content, |a| a).size(SIZE),
+            ];
+            crate::follow::follow_caret(scrollable(page).width(300).height(100)).into()
+        }
+
+        fn editor(&mut self) -> &mut State {
+            // The scrollable, the column, its second child.
+            self.tree.children[0].children[1].state.downcast_mut()
+        }
+
+        fn send(&mut self, event: Event, cursor: mouse::Cursor) {
+            let mut messages = Vec::new();
+            {
+                let mut element = Self::view(&self.content);
+                let node = element.as_widget_mut().layout(
+                    &mut self.tree,
+                    &self.renderer,
+                    &layout::Limits::new(Size::ZERO, LOW),
+                );
+                element.as_widget_mut().update(
+                    &mut self.tree,
+                    &event,
+                    Layout::new(&node),
+                    cursor,
+                    &self.renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &Rectangle::with_size(LOW),
+                );
+            }
+            for action in messages {
+                self.content.perform(action);
+            }
+        }
+
+        fn frame(&mut self) {
+            let now = Event::Window(window::Event::RedrawRequested(Instant::now()));
+            self.send(now, mouse::Cursor::Unavailable);
+        }
+
+        fn key(&mut self, named: Named) {
+            let key = keyboard::Key::Named(named);
+            let event = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            });
+            self.send(event, mouse::Cursor::Unavailable);
+            self.frame();
+        }
+
+        fn mouse(&mut self, event: mouse::Event, at: Point) {
+            self.send(Event::Mouse(event), mouse::Cursor::Available(at));
+            self.frame();
+        }
+
+        /// How far the page is scrolled.
+        fn scrolled(&mut self) -> f32 {
+            struct Offset(f32);
+            impl widget::Operation for Offset {
+                fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn widget::Operation)) {
+                    operate(self);
+                }
+                fn scrollable(
+                    &mut self,
+                    _id: Option<&Id>,
+                    _bounds: Rectangle,
+                    _content_bounds: Rectangle,
+                    translation: Vector,
+                    _state: &mut dyn operation::Scrollable,
+                ) {
+                    self.0 = translation.y;
+                }
+            }
+            let mut element = Self::view(&self.content);
+            let node = element.as_widget_mut().layout(
+                &mut self.tree,
+                &self.renderer,
+                &layout::Limits::new(Size::ZERO, LOW),
+            );
+            let mut offset = Offset(0.0);
+            element.as_widget_mut().operate(
+                &mut self.tree,
+                Layout::new(&node),
+                &self.renderer,
+                &mut offset,
+            );
+            offset.0
+        }
+
+        /// Whether the whole caret is in the window.
+        fn caret_shows(&mut self) -> bool {
+            let at = self.content.cursor();
+            let (p, h) = self.editor().caret(at, SIZE);
+            let top = HEAD + 10.0 + p.y - self.scrolled();
+            top >= 0.0 && top + h <= LOW.height
+        }
+    }
+
+    /// Typing past the bottom of the page, and moving back up past its top,
+    /// scrolls it along.
+    #[test]
+    fn the_page_follows_the_caret() {
+        let mut page = Page::new("");
+        assert_eq!(page.scrolled(), 0.0);
+        for _ in 0..12 {
+            page.key(Named::Enter);
+            assert!(page.caret_shows());
+        }
+        let end = page.scrolled();
+        assert!(end > HEAD);
+        for _ in 0..12 {
+            page.key(Named::ArrowUp);
+            assert!(page.caret_shows());
+        }
+        assert!(page.scrolled() < end);
+    }
+
+    /// Scrolling away from the caret stays put until it moves again.
+    #[test]
+    fn the_wheel_can_leave_the_caret() {
+        let mut page = Page::new("");
+        for _ in 0..12 {
+            page.key(Named::Enter);
+        }
+        let up = mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 1000.0 },
+        };
+        page.mouse(up, Point::new(50.0, 50.0));
+        page.frame();
+        assert_eq!(page.scrolled(), 0.0);
+        assert!(!page.caret_shows());
+        page.key(Named::Enter);
+        assert!(page.caret_shows());
+    }
+
+    /// A click at the edge doesn't slide the text from under the pointer.
+    #[test]
+    fn a_click_does_not_scroll() {
+        let mut page = Page::new("a\nb\nc\nd\ne\nf\ng\nh");
+        page.key(Named::ArrowDown);
+        let before = page.scrolled();
+        let at = Point::new(20.0, 98.0);
+        let cursor = page.content.cursor();
+        page.mouse(mouse::Event::ButtonPressed(mouse::Button::Left), at);
+        page.mouse(mouse::Event::ButtonReleased(mouse::Button::Left), at);
+        assert_ne!(page.content.cursor(), cursor);
+        assert_eq!(page.scrolled(), before);
+        page.key(Named::ArrowDown);
+        assert!(page.scrolled() > before);
     }
 }

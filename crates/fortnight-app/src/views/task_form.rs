@@ -23,8 +23,8 @@ use fortnight_core::parse;
 use fortnight_core::week::add_months;
 use iced::widget::overlay::menu;
 use iced::widget::{
-    Column, Row, Space, button, checkbox, column, combo_box, container, pick_list, row, text,
-    text_input,
+    Column, Row, Space, button, checkbox, column, combo_box, container, pick_list, row, scrollable,
+    text, text_input,
 };
 use iced::{Background, Border, Center, Color, Element, Fill, Theme, border};
 use jiff::ToSpan;
@@ -40,6 +40,7 @@ pub const TASK_NOTES_ID: &str = "task-notes";
 /// The id of a task form's notes' link prompt.
 pub const TASK_NOTES_LINK_ID: &str = "task-notes-link";
 use crate::calendar::{Popup, month_picker};
+use crate::follow::follow_caret;
 use crate::theme;
 
 // ---------------------------------------------------------------- priority
@@ -740,8 +741,12 @@ pub(super) fn form_fields<'a>(
 /// The id of the new-task dialog's title field, for `operation::focus`.
 pub const DIALOG_TITLE_ID: &str = "new-task-title";
 
+/// The height of the task dialog's row of buttons.
+const DIALOG_BUTTONS: f32 = 32.0;
+
 /// The task dialog's panel (the Week tab): a heading naming the day, the
-/// form, then the buttons. For a new task (`editing` false): Cancel and Add
+/// form, then the buttons. The form scrolls if the window is too low for it;
+/// the heading and the buttons stay. For a new task (`editing` false): Cancel and Add
 /// task. For an existing one: Delete on the left, Cancel and Save on the
 /// right. `Save` adds or saves, `Close` cancels, `Delete` deletes.
 /// `main.rs` shows it over everything.
@@ -769,34 +774,50 @@ pub fn task_dialog(
     let title = field("Title", &form.title, Message::EditTitle)
         .id(DIALOG_TITLE_ID)
         .into();
-    let body = column![heading, form_fields(form, today, title)]
-        .spacing(theme::SPACING * 1.5)
-        .push({
-            let mut buttons = Row::new().spacing(theme::SPACING / 2.0).align_y(Center);
-            if editing {
-                buttons = buttons.push(
-                    button(text("Delete").size(theme::TEXT_BODY))
-                        .padding([6, 12])
-                        .style(theme::danger_button)
-                        .on_press(Message::Delete),
-                );
-            }
-            buttons
-                .push(Space::new().width(Fill))
-                .push(
-                    button(text("Cancel").size(theme::TEXT_BODY))
-                        .padding([6, 12])
-                        .style(theme::text_button)
-                        .on_press(Message::Close),
-                )
-                .push(
-                    button(text(if editing { "Save" } else { "Add task" }).size(theme::TEXT_BODY))
-                        .padding([6, 16])
-                        .style(theme::primary_button)
-                        .on_press(Message::Save),
-                )
-        });
-    container(body).padding(theme::SPACING * 2.0).into()
+    let mut buttons = Row::new()
+        .spacing(theme::SPACING / 2.0)
+        .align_y(Center)
+        .height(DIALOG_BUTTONS);
+    if editing {
+        buttons = buttons.push(
+            button(text("Delete").size(theme::TEXT_BODY))
+                .padding([6, 12])
+                .style(theme::danger_button)
+                .on_press(Message::Delete),
+        );
+    }
+    let buttons = buttons
+        .push(Space::new().width(Fill))
+        .push(
+            button(text("Cancel").size(theme::TEXT_BODY))
+                .padding([6, 12])
+                .style(theme::text_button)
+                .on_press(Message::Close),
+        )
+        .push(
+            button(text(if editing { "Save" } else { "Add task" }).size(theme::TEXT_BODY))
+                .padding([6, 16])
+                .style(theme::primary_button)
+                .on_press(Message::Save),
+        );
+    // The scrollbar goes in the padding at the side.
+    let sides = [0.0, theme::SPACING * 2.0];
+    let fields = scrollable(container(form_fields(form, today, title)).padding(sides))
+        .direction(scrollable::Direction::Vertical(
+            scrollable::Scrollbar::new()
+                .width(6)
+                .scroller_width(6)
+                .margin(4),
+        ))
+        .width(Fill);
+    column![
+        container(heading).padding(sides),
+        follow_caret(fields).leave_below(DIALOG_BUTTONS),
+        container(buttons).padding(sides),
+    ]
+    .spacing(theme::SPACING * 1.5)
+    .padding([theme::SPACING * 2.0, 0.0])
+    .into()
 }
 
 #[cfg(test)]
@@ -970,5 +991,31 @@ mod tests {
         // Dialog view builds cleanly with both calendars and fields populated.
         edit.handle(&Message::TogglePlannedCalendar, today());
         let _ = task_dialog(&edit, Some(today()), true, today());
+    }
+
+    /// Long notes scroll inside the dialog: its buttons stay in the window.
+    #[test]
+    fn long_notes_leave_the_dialogs_buttons_in_place() {
+        use iced::advanced::{layout, widget::Tree};
+        let window = iced::Size::new(640.0, 500.0);
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            theme::FONT,
+            iced::Pixels(theme::TEXT_BODY),
+        ));
+        let mut form = EditForm::blank(&[], Weekday::Monday);
+        let notes = rich_notes::Action::Paste("line\n".repeat(60));
+        form.handle(&Message::EditNotes(notes), today());
+        let mut dialog = task_dialog(&form, None, true, today());
+        let mut tree = Tree::new(&dialog);
+        let limits = layout::Limits::new(iced::Size::ZERO, window);
+        let node = dialog.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let [_, fields, buttons] = node.children() else {
+            panic!("a heading, the fields and the buttons");
+        };
+        let (fields, buttons) = (fields.bounds(), buttons.bounds());
+        assert!(fields.height > 200.0);
+        assert_eq!(buttons.height, DIALOG_BUTTONS);
+        assert!(buttons.y >= fields.y + fields.height);
+        assert!(buttons.y + buttons.height <= window.height);
     }
 }

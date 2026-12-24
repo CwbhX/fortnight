@@ -447,7 +447,7 @@ fn summary_card<'a>(
         head = head.push(tools);
     }
     if let Some(status) = status {
-        head = head.push(space::horizontal()).push(status);
+        head = head.push(status);
     }
     let bar = container(head).padding(
         iced::Padding::from([theme::SPACING * 0.75, theme::SPACING * 1.5]).right(theme::SPACING),

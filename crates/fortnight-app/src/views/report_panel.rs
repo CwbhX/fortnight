@@ -23,7 +23,7 @@ use fortnight_core::domain::{Report, ReportId, ReportKind, ReportStatus, WeekRef
 use iced::widget::{
     Column, Row, button, column, markdown, mouse_area, row, text, text_editor, tooltip,
 };
-use iced::{Center, Element, Font, Padding, Theme, border, color};
+use iced::{Center, Element, Fill, Font, Padding, Theme, border, color};
 
 use crate::theme;
 
@@ -374,7 +374,8 @@ impl ReportPanel {
         Column::new().into()
     }
 
-    /// The status line for `kind` as an element (with Retry when offered).
+    /// The status line for `kind` as an element (with Retry when offered),
+    /// as wide as there is room for: a long error wraps beside Retry.
     pub fn status_view(&self, kind: ReportKind) -> Option<Element<'_, Message>> {
         let status = self.status(kind)?;
         let style: fn(&Theme) -> text::Style = if status.error {
@@ -382,9 +383,13 @@ impl ReportPanel {
         } else {
             theme::muted
         };
-        let mut line = row![text(status.text).size(theme::TEXT_SMALL).style(style)]
-            .spacing(theme::SPACING / 2.0)
-            .align_y(Center);
+        let label = text(status.text)
+            .size(theme::TEXT_SMALL)
+            .style(style)
+            .width(Fill)
+            .align_x(iced::Alignment::End)
+            .wrapping(text::Wrapping::WordOrGlyph);
+        let mut line = row![label].spacing(theme::SPACING / 2.0).align_y(Center);
         if status.retry {
             line = line.push(
                 button(text("Retry").size(theme::TEXT_SMALL))

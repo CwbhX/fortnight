@@ -83,6 +83,12 @@ pub trait Store {
     /// for a missing id; then nothing changes.
     fn set_positions(&self, positions: &[(TaskId, f64)]) -> StoreResult<()>;
 
+    /// Plans a task on `day` and sets `positions`, all or nothing (a drop on
+    /// another day). Writes a `PlannedChanged` event and bumps `updated_at`
+    /// if the planned day changed; the deadline stays as it is. Errors as
+    /// `set_positions` does; then nothing changes.
+    fn move_to_day(&self, id: TaskId, day: Date, positions: &[(TaskId, f64)]) -> StoreResult<()>;
+
     /// Deletes a task permanently, with its events, and returns both.
     /// Errors with `TaskNotFound` if absent.
     fn delete_task(&self, id: TaskId) -> StoreResult<DeletedTask>;

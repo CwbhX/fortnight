@@ -721,6 +721,32 @@ impl Store for SqliteStore {
         tx.commit().map_err(db)
     }
 
+    fn move_to_day(&self, id: TaskId, day: Date, positions: &[(TaskId, f64)]) -> StoreResult<()> {
+        let tx = self.write_tx()?;
+        let old = query_task(&tx, id)?.ok_or(StoreError::TaskNotFound(id))?;
+        if old.planned_for != Some(day) {
+            let now = ts_to_sql(self.now());
+            tx.execute(
+                "UPDATE tasks SET planned_for = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, date_to_sql(day), now],
+            )
+            .map_err(db)?;
+            insert_event(
+                &tx,
+                Some(id),
+                &now,
+                &EventKind::PlannedChanged {
+                    from: old.planned_for,
+                    to: Some(day),
+                },
+            )?;
+        }
+        for &(id, position) in positions {
+            update_position(&tx, id, position)?;
+        }
+        tx.commit().map_err(db)
+    }
+
     fn set_status(&self, id: TaskId, status: TaskStatus) -> StoreResult<()> {
         let tx = self.write_tx()?;
         let old: String = tx
@@ -2639,6 +2665,59 @@ mod tests {
         ));
         assert_eq!(order(&s), reordered);
         s.set_positions(&[]).unwrap();
+    }
+
+    #[test]
+    fn move_to_day_is_all_or_nothing() {
+        let s = store();
+        let due = date(2026, 11, 20);
+        let a = s
+            .add_task(NewTask {
+                due_on: Some(due),
+                ..new_task("a")
+            })
+            .unwrap();
+        let b = s.add_task(new_task("b")).unwrap();
+        let before = (s.list_tasks().unwrap(), all_events(&s));
+        let day = date(2026, 11, 18);
+
+        // A position that can't be saved: the day isn't saved either.
+        assert_eq!(
+            s.move_to_day(a.id, day, &[(a.id, 5.0), (999, 6.0)]),
+            Err(StoreError::TaskNotFound(999))
+        );
+        assert!(matches!(
+            s.move_to_day(a.id, day, &[(a.id, f64::NAN)]),
+            Err(StoreError::Invalid(_))
+        ));
+        assert_eq!(
+            s.move_to_day(999, day, &[(a.id, 5.0)]),
+            Err(StoreError::TaskNotFound(999))
+        );
+        assert_eq!((s.list_tasks().unwrap(), all_events(&s)), before);
+
+        s.move_to_day(a.id, day, &[(b.id, 1.0), (a.id, 2.0)])
+            .unwrap();
+        let moved = s.get_task(a.id).unwrap().unwrap();
+        assert_eq!(
+            (moved.planned_for, moved.due_on, moved.position),
+            (Some(day), Some(due), 2.0)
+        );
+        assert_eq!(s.get_task(b.id).unwrap().unwrap().position, 1.0);
+        let events = s.task_events(a.id).unwrap();
+        assert_eq!(
+            events.last().unwrap().kind,
+            EventKind::PlannedChanged {
+                from: None,
+                to: Some(day)
+            }
+        );
+
+        // Already on that day: only the order changes.
+        s.move_to_day(a.id, day, &[(a.id, 0.5)]).unwrap();
+        let again = s.get_task(a.id).unwrap().unwrap();
+        assert_eq!((again.position, again.updated_at), (0.5, moved.updated_at));
+        assert_eq!(s.task_events(a.id).unwrap(), events);
     }
 
     #[test]
