@@ -1424,10 +1424,13 @@ mod tests {
         let [bullet, plain, nested] = &state.blocks[..] else {
             panic!("three blocks");
         };
-        assert_eq!(bullet.origin, Point::new(gutter(List::Bullet), 0.0));
+        // A gutter is wider than its minimum when the system font's marker is.
+        assert!(bullet.gutter >= gutter(List::Bullet));
+        assert!(nested.gutter >= gutter(List::Dash));
+        assert_eq!(bullet.origin, Point::new(bullet.gutter, 0.0));
         assert!(bullet.marker.is_some() && plain.marker.is_none());
         assert_eq!(plain.origin, Point::new(0.0, bullet.height));
-        assert_eq!(nested.origin.x, INDENT + gutter(List::Dash));
+        assert_eq!(nested.origin.x, INDENT + nested.gutter);
         assert_eq!(
             state.total_height(),
             bullet.height + plain.height + nested.height
