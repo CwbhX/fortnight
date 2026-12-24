@@ -1,12 +1,15 @@
-# Plain, unsigned archives on tag push (PLAN.md section 10, M7). No installers.
+# Plain archives on tag push. No installers. Running it by hand from the Actions
+# tab builds the same archives without publishing a release.
 #   Windows: .zip, x86_64 and aarch64
-#   macOS:   .zip, one universal binary (+ Fortnight.app when `cargo xtask bundle` exists)
+#   macOS:   .zip, universal Fortnight.app and binaries. Signed and notarized when
+#            the secrets listed in ci/sign-macos.sh are set, else signed ad hoc.
 #   Linux:   .tar.gz, x86_64 and aarch64, built with cargo-zigbuild against glibc 2.28
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -109,40 +112,30 @@ jobs:
             lipo -info universal/$b
           done
 
-      # `cargo xtask bundle` (written separately) wraps the macOS binary in
-      # Fortnight.app. We do not know in advance where it writes the bundle or
-      # whether it rebuilds the binary, so: run it, find the .app, and put the
-      # universal binary inside it. If the command is missing or fails, the
-      # archive simply ships without the .app.
       - name: Fortnight.app
         run: |
-          rm -rf bundle-out && mkdir -p bundle-out
-          mkdir -p target/release
-          cp universal/Fortnight target/release/Fortnight
-          if cargo xtask bundle; then
-            app=$(find target -maxdepth 4 -name Fortnight.app -type d | head -n 1)
-            if [ -n "$app" ]; then
-              for exe in "$app"/Contents/MacOS/*; do
-                cp universal/Fortnight "$exe"
-                lipo -info "$exe"
-              done
-              ditto "$app" bundle-out/Fortnight.app
-            else
-              echo "::warning::cargo xtask bundle succeeded but no Fortnight.app was found; shipping without it"
-            fi
-          else
-            echo "::warning::cargo xtask bundle is not available or failed; shipping without Fortnight.app"
-          fi
+          cargo xtask bundle --universal
+          lipo -info target/bundle/Fortnight.app/Contents/MacOS/Fortnight
+
+      - name: Collect
+        run: |
+          name="fortnight-${{ github.ref_name }}-macos-universal"
+          echo "name=$name" >> "$GITHUB_ENV"
+          mkdir -p "dist/$name"
+          cp universal/Fortnight universal/fortnight-cli README.md LICENSE "dist/$name/"
+          ditto target/bundle/Fortnight.app "dist/$name/Fortnight.app"
+
+      - name: Sign
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: ci/sign-macos.sh "dist/$name"
 
       - name: Package
         run: |
-          name="fortnight-${{ github.ref_name }}-macos-universal"
-          mkdir -p "dist/$name"
-          cp universal/Fortnight universal/fortnight-cli "dist/$name/"
-          for f in README.md LICENSE; do
-            if [ -f "$f" ]; then cp "$f" "dist/$name/"; fi
-          done
-          if [ -d bundle-out/Fortnight.app ]; then ditto bundle-out/Fortnight.app "dist/$name/Fortnight.app"; fi
           (cd dist && zip -r -y -q "$name.zip" "$name")
           ls -l dist
 
@@ -209,6 +202,7 @@ jobs:
   publish:
     name: GitHub release
     needs: [windows, macos, linux]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write
