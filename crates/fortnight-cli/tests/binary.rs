@@ -118,17 +118,32 @@ fn facts_work_without_an_llm_and_llm_commands_exit_2_when_unconfigured() {
 /// A server on this machine that answers one request with 401; `join` gives
 /// the request it got.
 fn one_request_server() -> (String, std::thread::JoinHandle<String>) {
-    use std::io::{Read, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let served = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0; 1024];
-        let n = stream.read(&mut request).unwrap();
+        // Read all of it: closing with some unread resets the connection on
+        // Windows, and the client then loses the answer.
+        let mut reader = BufReader::new(&stream);
+        let mut request = String::new();
+        let mut body_len = 0;
+        loop {
+            let start = request.len();
+            assert_ne!(reader.read_line(&mut request).unwrap(), 0, "cut short");
+            let line = request[start..].trim_end().to_ascii_lowercase();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(len) = line.strip_prefix("content-length:") {
+                body_len = len.trim().parse().unwrap();
+            }
+        }
+        reader.read_exact(&mut vec![0; body_len]).unwrap();
         let _ = stream.write_all(
             b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
-        String::from_utf8_lossy(&request[..n]).into_owned()
+        request
     });
     (url, served)
 }
