@@ -19,6 +19,15 @@ pub struct Subtask {
 
 /// One notes line as a subtask, if it is a checklist line.
 pub fn subtask_line(line: &str) -> Option<Subtask> {
+    let (done, text) = checklist_parts(line)?;
+    Some(Subtask {
+        done,
+        text: text.trim().to_string(),
+    })
+}
+
+/// Leaves the text after the marker untouched, including any line ending.
+fn checklist_parts(line: &str) -> Option<(bool, &str)> {
     let rest = line.trim_start().strip_prefix("- [")?;
     let (mark, text) = rest.split_at_checked(1)?;
     let text = text.strip_prefix("] ")?;
@@ -27,10 +36,22 @@ pub fn subtask_line(line: &str) -> Option<Subtask> {
         "x" | "X" => true,
         _ => return None,
     };
-    Some(Subtask {
-        done,
-        text: text.trim().to_string(),
-    })
+    Some((done, text))
+}
+
+/// Repeat a task without moving checklist lines or reformatting its notes.
+pub(crate) fn reset_subtasks(notes: &str) -> String {
+    let mut out = String::with_capacity(notes.len());
+    for line in notes.split_inclusive('\n') {
+        if let Some((true, text)) = checklist_parts(line) {
+            out.push_str(&line[..line.len() - line.trim_start().len()]);
+            out.push_str("- [ ] ");
+            out.push_str(text);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
 }
 
 /// Splits notes into their subtasks and the remaining text (trimmed).

@@ -283,12 +283,7 @@ pub fn done(
         {
             match store.list_tasks() {
                 Ok(existing) => {
-                    let already_exists = existing.iter().any(|t| {
-                        t.status.is_open()
-                            && t.title == next.title
-                            && t.recurrence == next.recurrence
-                            && t.planned_for == next.planned_for
-                    });
+                    let already_exists = existing.iter().any(|t| t.matches_occurrence(&next));
                     if !already_exists {
                         match store.add_task(next) {
                             Ok(spawned) => {

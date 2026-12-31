@@ -155,6 +155,18 @@ pub struct Task {
 }
 
 impl Task {
+    /// A repeat can already exist after reopening and completing its predecessor.
+    /// Keep distinct projects and private work separate, even with identical titles.
+    pub fn matches_occurrence(&self, next: &NewTask) -> bool {
+        self.status.is_open()
+            && self.recurrence.is_some()
+            && self.recurrence == next.recurrence
+            && self.planned_for == next.planned_for
+            && self.title == next.title
+            && self.project == next.project
+            && self.private == next.private
+    }
+
     pub fn is_done(&self) -> bool {
         self.status == TaskStatus::Done
     }
@@ -222,18 +234,9 @@ pub fn next_occurrence(task: &Task, today: Date) -> Option<NewTask> {
         (None, Some(d)) => Some(recurrence.next_date(d.max(today))),
         (_, None) => None,
     };
-    let (mut subtasks, text) = crate::notes::split_notes(&task.notes);
-    let notes = if subtasks.is_empty() {
-        task.notes.clone()
-    } else {
-        for s in &mut subtasks {
-            s.done = false;
-        }
-        crate::notes::join_notes(&subtasks, &text)
-    };
     Some(NewTask {
         title: task.title.clone(),
-        notes,
+        notes: crate::notes::reset_subtasks(&task.notes),
         project: task.project.clone(),
         due_on: next_due,
         planned_for: Some(next_planned),
@@ -916,6 +919,42 @@ mod tests {
         assert!(w.contains(jiff::civil::date(2026, 11, 22)));
         assert!(!w.contains(jiff::civil::date(2026, 11, 23)));
         assert_eq!(w.next().prev(), w);
+    }
+
+    #[test]
+    fn repeat_matches_only_open_work_in_the_same_project_and_privacy_group() {
+        let mut task = Task {
+            title: "Review".into(),
+            project: Some("Home".into()),
+            recurrence: Some(Recurrence::Daily),
+            ..Task::default()
+        };
+        let next = next_occurrence(&task, jiff::civil::date(2026, 11, 18)).unwrap();
+        assert!(!task.matches_occurrence(&next));
+        task.planned_for = next.planned_for;
+        assert!(task.matches_occurrence(&next));
+        task.private = true;
+        assert!(!task.matches_occurrence(&next));
+        task.private = false;
+        task.project = None;
+        assert!(!task.matches_occurrence(&next));
+        task.project = next.project.clone();
+        task.status = TaskStatus::Done;
+        assert!(!task.matches_occurrence(&next));
+    }
+
+    #[test]
+    fn recurrence_only_resets_checked_boxes_in_place() {
+        let task = Task {
+            notes: "  Prep\r\n  - [X]  item  \r\nNote [x] here\n- [ ] open\n\t- [x] last\n".into(),
+            recurrence: Some(Recurrence::Daily),
+            ..Task::default()
+        };
+        let next = next_occurrence(&task, Date::constant(2026, 12, 31)).unwrap();
+        assert_eq!(
+            next.notes,
+            "  Prep\r\n  - [ ]  item  \r\nNote [x] here\n- [ ] open\n\t- [ ] last\n"
+        );
     }
 
     #[test]

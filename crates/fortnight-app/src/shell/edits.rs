@@ -310,13 +310,7 @@ impl Ready {
             return None;
         }
         let next = next_occurrence(before, today)?;
-        let exists = self.tasks.iter().any(|t| {
-            t.status.is_open()
-                && t.title == next.title
-                && t.recurrence == next.recurrence
-                && t.planned_for == next.planned_for
-        });
-        if exists {
+        if self.tasks.iter().any(|t| t.matches_occurrence(&next)) {
             return None;
         }
         match self.store.add_task(next) {

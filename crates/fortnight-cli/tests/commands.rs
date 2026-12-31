@@ -506,6 +506,30 @@ fn done_spawns_next_occurrence_for_recurring_task_idempotently() {
 }
 
 #[test]
+fn done_keeps_recurring_tasks_separate_across_projects_and_privacy() {
+    let s = store();
+    for (project, private) in [("ops", false), ("engineering", false), ("ops", true)] {
+        let task = s
+            .add_task(NewTask {
+                title: "Check inbox".into(),
+                project: Some(project.into()),
+                planned_for: Some(wednesday()),
+                recurrence: Some(Recurrence::Daily),
+                private,
+                ..NewTask::default()
+            })
+            .unwrap();
+        commands::done(&s, &[task.id], false, wednesday(), &mut Vec::new()).unwrap();
+        assert!(s.list_tasks().unwrap().iter().any(|next| {
+            next.status.is_open()
+                && next.planned_for == Some(date(2026, 11, 19))
+                && next.project.as_deref() == Some(project)
+                && next.private == private
+        }));
+    }
+}
+
+#[test]
 fn delete_soft_and_forever_and_missing_ids() {
     let s = store();
     let a = add_task(&s, "alpha", None);

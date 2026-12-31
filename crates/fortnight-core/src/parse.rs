@@ -144,15 +144,16 @@ pub fn quick_add_task(input: &str, today: Date, default_day: Option<Date>) -> Op
 /// Decimal hours per day (`6`, `5.5`, `7,25`) as whole minutes. More than 0
 /// and at most 24 hours.
 pub fn parse_hours(s: &str) -> Option<u32> {
-    let s = s.trim().replace(',', ".");
-    if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return None;
+    let mut s = s.trim().replace(',', ".");
+    // The settings field also accepts `.5` and `5.`.
+    if s.starts_with('.') {
+        s.insert(0, '0');
     }
-    let hours: f64 = s.parse().ok()?;
-    let minutes = (hours * 60.0).round();
-    (1.0..=24.0 * 60.0)
-        .contains(&minutes)
-        .then_some(minutes as u32)
+    if s.ends_with('.') {
+        s.push('0');
+    }
+    let minutes = hours(&s, 24)?;
+    (minutes > 0).then_some(minutes as u32)
 }
 
 /// Minutes as decimal hours with at most two decimals: 360 → `6`,
@@ -194,7 +195,7 @@ fn estimate_body(body: &str) -> Option<u32> {
         let m = m.strip_suffix('m')?;
         whole(h)?.checked_mul(60)?.checked_add(whole(m)?)?
     } else if let Some(h) = t.strip_suffix('h') {
-        hours(h)?
+        hours(h, u64::from(MAX_ESTIMATE_MINUTES / 60))?
     } else {
         whole(t.strip_suffix('m')?)?
     };
@@ -215,20 +216,19 @@ fn whole(s: &str) -> Option<u64> {
 }
 
 /// `2` or `1.5` hours, in minutes rounded to the nearest minute.
-fn hours(s: &str) -> Option<u64> {
-    let Some((int, frac)) = s.split_once('.') else {
-        return whole(s)?.checked_mul(60);
-    };
-    // Validate both halves, then let f64 do the arithmetic. Anything large
-    // enough to lose precision is far over the limit anyway.
-    if !is_digits(int) || !is_digits(frac) {
+fn hours(s: &str, max_hours: u64) -> Option<u64> {
+    let (int, frac) = s.split_once('.').unwrap_or((s, "0"));
+    let h = whole(int)?;
+    if !is_digits(frac) || h > max_hours || (h == max_hours && frac.bytes().any(|b| b != b'0')) {
         return None;
     }
-    let minutes = (s.parse::<f64>().ok()? * 60.0).round();
-    if minutes > f64::from(MAX_ESTIMATE_MINUTES) {
-        return None;
-    }
-    Some(minutes as u64)
+    // Multiply the fractional digits by 600 (tenths of a minute per hour)
+    // from right to left, keeping just the carry. This rounds half minutes
+    // exactly even for inputs like 1.025h, whose f64 product is below 61.5.
+    let tenths = frac.bytes().rev().fold(0, |carry, digit| {
+        (u64::from(digit - b'0') * 600 + carry) / 10
+    });
+    Some(h * 60 + (tenths + 5) / 10)
 }
 
 /// A standalone `!`, `!!` or `!!!`.
@@ -503,6 +503,22 @@ mod tests {
             priority,
             ..qa(title, project, due)
         }
+    }
+
+    #[test]
+    fn decimal_hours_round_half_minutes_up_and_check_limits_before_rounding() {
+        assert_eq!(parse_estimate("1.025h"), Some(62));
+        assert_eq!(parse_hours("1,025"), Some(62));
+        assert_eq!(parse_hours("1.024999999999999999999"), Some(61));
+        assert_eq!(parse_hours("24.001"), None);
+        assert_eq!(parse_hours("24.000"), Some(1440));
+        assert_eq!(parse_hours(".5"), Some(30));
+        assert_eq!(parse_hours("5."), Some(300));
+        assert_eq!(parse_estimate("168.000h"), Some(10080));
+        assert_eq!(
+            parse_quick_add("Trip ~168.001h", TODAY),
+            qa("Trip ~168.001h", None, None)
+        );
     }
 
     #[test]
