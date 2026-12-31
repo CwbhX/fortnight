@@ -426,6 +426,10 @@ impl App {
 impl Ready {
     fn open() -> Result<Ready, String> {
         let dir = datadir::resolve(data_dir_flag()).map_err(|e| e.to_string())?;
+        Self::open_in(dir)
+    }
+
+    fn open_in(dir: PathBuf) -> Result<Ready, String> {
         datadir::ensure(&dir).map_err(|e| e.to_string())?;
         let store = SqliteStore::open(&datadir::db_path(&dir)).map_err(|e| e.to_string())?;
         // A concurrent write during startup must still be noticed on the next tick.
@@ -773,7 +777,14 @@ impl Ready {
                 // Flush any pending day notes before quitting so last-second
                 // typing is never lost.
                 for (day, text) in self.day_view.flush_notes() {
-                    let _ = self.save_notes(day, &text);
+                    if !self.save_notes(day, &text) {
+                        self.day_view.notes_unsaved(day, text);
+                    }
+                }
+                if self.day_view.notes_pending() {
+                    // Leave the window open with the save error and let the
+                    // usual autosave retry the days that failed.
+                    return Task::none();
                 }
                 if self.window_size != self.settings.window_size {
                     let mut s = self.settings.clone();
@@ -1140,6 +1151,39 @@ mod tests {
     use super::*;
 
     use jiff::civil::date;
+
+    #[test]
+    fn close_retries_unsaved_notes_after_a_stale_log_write_fails() {
+        use fortnight_app::views::rich_notes;
+        let dir = std::env::temp_dir().join(format!(
+            "fortnight-close-{}-{}",
+            std::process::id(),
+            Timestamp::now().as_nanosecond()
+        ));
+        let mut app = Ready::open_in(dir.clone()).unwrap();
+        app.tab = Tab::Today;
+        let old = app.store.add_log(None, "original").unwrap();
+        app.selected = app.tz.to_datetime(old.at).date();
+        app.reload_tasks();
+        app.refresh();
+        app.day_view
+            .update(day::Message::EditDayNotes(rich_notes::Action::Insert(
+                "important".into(),
+            )));
+        // The cached log no longer exists, so SQLite rejects its replacement.
+        app.store.delete_log(old.id).unwrap();
+        let first = app.update(Message::CloseRequested);
+        assert_eq!(first.units(), 0);
+        assert!(app.error.is_some());
+        assert!(app.day_view.notes_pending());
+        let retry = app.update(Message::CloseRequested);
+        assert!(retry.units() > 0);
+        assert!(!app.day_view.notes_pending());
+        assert_eq!(app.events.len(), 1);
+        assert!(app.events[0].log_text().unwrap().contains("important"));
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn the_selection_follows_a_new_day_only_from_the_old_today() {
