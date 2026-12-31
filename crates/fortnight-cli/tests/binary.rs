@@ -81,6 +81,53 @@ fn add_then_list_then_done() {
 }
 
 #[test]
+fn export_preserves_live_data_files_but_can_refresh_an_export() {
+    let dir = temp_dir("export");
+    assert!(run(&dir, &["add", "Keep this"]).status.success());
+    let export_to = |path: &Path| {
+        command(&dir, "2026-11-16", &["export", "--out"])
+            .arg(path)
+            .output()
+            .unwrap()
+    };
+    let journal = dir.join("fortnight.db-journal");
+    assert!(!export_to(&journal).status.success());
+    assert!(!journal.exists());
+    for name in [
+        "fortnight.db",
+        "llm-key",
+        "llm-key-decision",
+        "fortnight.lock",
+    ] {
+        let path = dir.join(name);
+        if !path.exists() {
+            std::fs::write(&path, "placeholder").unwrap();
+        }
+        let original = std::fs::read(&path).unwrap();
+        let result = export_to(&path);
+        assert!(!result.status.success(), "{name}");
+        assert!(
+            stderr(&result).contains("Fortnight data"),
+            "{}",
+            stderr(&result)
+        );
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+    #[cfg(unix)]
+    {
+        let alias = dir.join("alias.md");
+        std::os::unix::fs::symlink(dir.join("fortnight.db"), &alias).unwrap();
+        assert!(!export_to(&alias).status.success());
+    }
+    let copy = dir.join("tasks.md");
+    std::fs::write(&copy, "old copy").unwrap();
+    let result = export_to(&copy);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(std::fs::read_to_string(copy).unwrap().contains("Keep this"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn facts_work_without_an_llm_and_llm_commands_exit_2_when_unconfigured() {
     let dir = temp_dir("llm");
     assert!(run(&dir, &["add", "something", "wed"]).status.success());

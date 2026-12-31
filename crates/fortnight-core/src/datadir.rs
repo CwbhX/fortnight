@@ -17,6 +17,47 @@ pub enum DataDirError {
     NotWritable { path: PathBuf, reason: String },
 }
 
+/// Keep exports from replacing live files, including through a link.
+/// Reserve the lock, journal and key names even before those files exist.
+pub fn is_data_file(dir: &Path, dest: &Path) -> std::io::Result<bool> {
+    let files = [
+        db_path(dir),
+        dir.join("fortnight.db-journal"),
+        lock_path(dir),
+        crate::vault::key_path(dir),
+        crate::vault::decision_key_path(dir),
+    ];
+    if files.iter().any(|p| p.file_name() == dest.file_name()) {
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if parent.canonicalize()? == dir.canonicalize()? {
+            return Ok(true);
+        }
+    }
+    if !dest.try_exists()? {
+        return Ok(false);
+    }
+    for path in files {
+        if !path.try_exists()? {
+            continue;
+        }
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            let (a, b) = (dest.metadata()?, path.metadata()?);
+            a.dev() == b.dev() && a.ino() == b.ino()
+        };
+        #[cfg(not(unix))]
+        let same = dest.canonicalize()? == path.canonicalize()?;
+        if same {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The folder name used beside the executable.
 pub const DIR_NAME: &str = "fortnight-data";
 

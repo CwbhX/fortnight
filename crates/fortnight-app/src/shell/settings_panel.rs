@@ -167,7 +167,16 @@ impl Ready {
         }
         let filename = format!("fortnight-export-{today}.{}", format.extension());
         let path = dir.join(&filename);
-        match std::fs::write(&path, content) {
+        let result =
+            fortnight_core::datadir::is_data_file(&self.data_dir, &path).and_then(|reserved| {
+                if reserved {
+                    return Err(std::io::Error::other(
+                        "The export points to a Fortnight data file.",
+                    ));
+                }
+                std::fs::write(&path, content)
+            });
+        match result {
             Ok(()) => {
                 self.export_status = Some(Ok(format!("Saved to {}", path.display())));
             }

@@ -124,7 +124,17 @@ fn execute(cli: Cli, out: &mut dyn Write) -> CliResult<()> {
         Command::Delete { ids, forever } => commands::delete(store, &ids, forever, out),
         Command::Edit(opts) => commands::edit(store, &opts, today, out),
         Command::Log { task, words } => commands::log(store, task, &words, out),
-        Command::Export(a) => commands::export(store, a.format, &now, a.out.as_deref(), out),
+        Command::Export(a) => {
+            if let Some(path) = &a.out
+                && datadir::is_data_file(&dir, path)?
+            {
+                return Err(CliError::usage(format!(
+                    "cannot export over Fortnight data at {}. Choose a different --out path.",
+                    path.display()
+                )));
+            }
+            commands::export(store, a.format, &now, a.out.as_deref(), out)
+        }
         Command::Summary(a) => block_on(async {
             let saved = store.load_settings()?;
             let make = |uses_decision| {
