@@ -158,6 +158,37 @@ impl SqliteStore {
         self
     }
 
+    /// Refresh a complete history after local writes that only append events.
+    /// For deletes, restores, undo and note replacement, read the full history
+    /// instead. A different connection may have made any of those changes.
+    pub fn refresh_after_append(
+        &self,
+        events: &mut Vec<Event>,
+        data_version: i64,
+    ) -> StoreResult<()> {
+        // Backdated notes mean the last event need not have the largest id.
+        let newest = events.iter().map(|e| e.id).max().unwrap_or(0);
+        // Use the integer primary key. Otherwise SQLite may walk the entire
+        // timestamp index to satisfy ORDER BY, even for a single new row.
+        let added = query_events(&self.conn, "NOT INDEXED WHERE id > ?1", [newest])?;
+        // Check after the query so an external commit during the read also
+        // triggers a full reload. Leave the caller's copy intact on error.
+        if self.data_version()? != data_version {
+            *events = self.events_between(Timestamp::MIN, Timestamp::MAX)?;
+        } else {
+            let key = |e: &Event| (e.at, e.id);
+            let out_of_order = events
+                .last()
+                .zip(added.first())
+                .is_some_and(|(a, b)| key(a) > key(b));
+            events.extend(added);
+            if out_of_order {
+                events.sort_unstable_by_key(key);
+            }
+        }
+        Ok(())
+    }
+
     /// An in-memory database with the schema applied. For tests.
     pub fn open_in_memory() -> StoreResult<Self> {
         Self::init(Connection::open_in_memory().map_err(db)?)
@@ -2835,6 +2866,35 @@ mod tests {
             .pragma_query_value(None, "foreign_keys", |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn append_refresh_keeps_time_order_and_handles_equal_and_backdated_events() {
+        let s = store();
+        let version = s.data_version().unwrap();
+        let mut events = vec![];
+        for day in [3, 1, 2, 3] {
+            let at = ts(&format!("2026-11-0{day}T10:00:00Z"));
+            s.add_log_at(None, "note", at).unwrap();
+            s.refresh_after_append(&mut events, version).unwrap();
+            assert_eq!(events, all_events(&s));
+        }
+        s.refresh_after_append(&mut events, version).unwrap();
+        assert_eq!(events, all_events(&s));
+    }
+
+    #[test]
+    fn append_refresh_reconciles_external_deletions() {
+        let tmp = TempDb::new("append_refresh");
+        let a = SqliteStore::open(&tmp.0).unwrap();
+        let b = SqliteStore::open(&tmp.0).unwrap();
+        let t = a.add_task(new_task("removed externally")).unwrap();
+        let version = a.data_version().unwrap();
+        let mut events = all_events(&a);
+        b.delete_task(t.id).unwrap();
+        a.add_task(new_task("local")).unwrap();
+        a.refresh_after_append(&mut events, version).unwrap();
+        assert_eq!(events, all_events(&a));
     }
 
     #[test]

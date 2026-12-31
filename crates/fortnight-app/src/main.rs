@@ -207,7 +207,7 @@ struct Ready {
     /// Result of the last Settings export action.
     export_status: Option<Result<String, String>>,
     /// Last seen SQLite `PRAGMA data_version` for detecting external CLI writes.
-    last_data_version: i64,
+    last_data_version: Option<i64>,
     /// Last observed window size `(width, height)`, persisted on close.
     window_size: Option<(u32, u32)>,
     /// Saved window size has been applied once on launch.
@@ -428,6 +428,8 @@ impl Ready {
         let dir = datadir::resolve(data_dir_flag()).map_err(|e| e.to_string())?;
         datadir::ensure(&dir).map_err(|e| e.to_string())?;
         let store = SqliteStore::open(&datadir::db_path(&dir)).map_err(|e| e.to_string())?;
+        // A concurrent write during startup must still be noticed on the next tick.
+        let last_data_version = store.data_version().ok();
         let settings = store.load_settings().map_err(|e| e.to_string())?;
         theme::set_accent(settings.accent);
         theme::set_today_width(settings.today_width);
@@ -435,7 +437,6 @@ impl Ready {
         let events = store
             .events_between(Timestamp::MIN, Timestamp::MAX)
             .map_err(|e| e.to_string())?;
-        let last_data_version = store.data_version().unwrap_or(0);
         let window_size = settings.window_size;
         let tz = TimeZone::system();
         let today = Timestamp::now().to_zoned_datetime(tz.clone()).date();
@@ -569,10 +570,10 @@ impl Ready {
         let Ok(version) = self.store.data_version() else {
             return false;
         };
-        if version == self.last_data_version {
+        if Some(version) == self.last_data_version {
             return false;
         }
-        self.last_data_version = version;
+        self.last_data_version = Some(version);
         if let Ok(settings) = self.store.load_settings() {
             theme::set_accent(settings.accent);
             theme::set_today_width(settings.today_width);

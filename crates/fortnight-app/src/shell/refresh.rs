@@ -29,15 +29,35 @@ pub(crate) struct Derived {
 
 impl Ready {
     pub(crate) fn reload_tasks(&mut self) {
+        self.reload(None);
+    }
+
+    /// Only for edits that leave all previous event rows untouched.
+    pub(super) fn reload_after_append(&mut self) {
+        self.reload(self.last_data_version);
+    }
+
+    fn reload(&mut self, append_version: Option<i64>) {
         self.tasks_changed = true;
         self.invalidate();
         match self.store.list_tasks() {
             Ok(tasks) => self.tasks = tasks,
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => {
+                self.last_data_version = None;
+                self.error = Some(e.to_string());
+            }
         }
-        match self.store.events_between(Timestamp::MIN, Timestamp::MAX) {
-            Ok(events) => self.events = events,
-            Err(e) => self.error = Some(e.to_string()),
+        let result = match append_version {
+            Some(version) => self.store.refresh_after_append(&mut self.events, version),
+            None => self
+                .store
+                .events_between(Timestamp::MIN, Timestamp::MAX)
+                .map(|events| self.events = events),
+        };
+        if let Err(e) = result {
+            // Retry a full read on the next sync, even after a failed deletion reload.
+            self.last_data_version = None;
+            self.error = Some(e.to_string());
         }
     }
 

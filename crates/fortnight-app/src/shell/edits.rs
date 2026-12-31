@@ -335,7 +335,7 @@ impl Ready {
                 false
             }
         };
-        self.reload_tasks();
+        self.reload_after_append();
         added
     }
 
@@ -355,7 +355,7 @@ impl Ready {
                 false
             }
         };
-        self.reload_tasks();
+        self.reload_after_append();
         saved
     }
 
@@ -382,7 +382,7 @@ impl Ready {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
-        self.reload_tasks();
+        self.reload_after_append();
     }
 
     /// [`set_status`](Self::set_status) from the Today tab. A task ticked
@@ -416,7 +416,7 @@ impl Ready {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
-        self.reload_tasks();
+        self.reload_after_append();
     }
 
     /// Moves task `id` to `day` (a Week-tab drop): plans it on that day if it
@@ -438,7 +438,7 @@ impl Ready {
                 }
                 Err(e) => self.error = Some(e.to_string()),
             }
-            self.reload_tasks();
+            self.reload_after_append();
         }
     }
 
