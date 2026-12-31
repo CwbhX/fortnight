@@ -119,10 +119,10 @@ pub struct SlippedTask {
     pub id: i64,
     pub title: String,
     pub project: Option<String>,
-    /// The deadline before the week's first later move.
+    /// The deadline at the start of the week, or the first one assigned.
     pub from: Date,
     pub from_weekday: &'static str,
-    /// The deadline after the week's last later move.
+    /// The deadline at the end of the week.
     pub to: Date,
     pub to_weekday: &'static str,
     /// Days from `from` to `to`.
@@ -199,17 +199,22 @@ pub fn summary_facts(
         })
         .collect();
 
-    let mut ordered = tasks.clone();
-    sort_by_due(&mut ordered);
-
-    let progressed: Vec<ProgressedTask> = ordered
+    // Use the status and deadline at the end of the week.
+    let mut open: Vec<(&Task, Option<Date>, TaskStatus)> = tasks
         .iter()
-        .filter_map(|t| {
+        .copied()
+        .map(|t| {
             let all = history.of(t.id);
-            let status = lw.status_at_end(t, all);
-            if !status.is_open() {
-                return None;
-            }
+            (t, lw.due_at_end(t, all), lw.status_at_end(t, all))
+        })
+        .filter(|(_, _, status)| status.is_open())
+        .collect();
+    open.sort_by(|&(a, da, _), &(b, db, _)| cmp_due((a, da), (b, db)));
+
+    let progressed: Vec<ProgressedTask> = open
+        .iter()
+        .filter_map(|&(t, due_on, status)| {
+            let all = history.of(t.id);
             let in_week = lw.events(all);
             let started = in_week.iter().any(|e| {
                 matches!(
@@ -224,7 +229,6 @@ pub fn summary_facts(
                 || in_week
                     .iter()
                     .any(|e| matches!(e.kind, EventKind::Log { .. } | EventKind::Edited { .. }));
-            let due_on = lw.due_at_end(t, all);
             worked.then(|| ProgressedTask {
                 id: t.id,
                 title: clean_title(&t.title),
@@ -240,17 +244,9 @@ pub fn summary_facts(
         .collect();
     let progressed_ids: BTreeSet<TaskId> = progressed.iter().map(|p| p.id).collect();
 
-    // Open at the end of the week, with the deadline it had then.
-    let open: Vec<(&Task, Option<Date>, TaskStatus)> = ordered
-        .iter()
-        .copied()
-        .filter(|t| lw.existed(t))
-        .map(|t| {
-            let all = history.of(t.id);
-            (t, lw.due_at_end(t, all), lw.status_at_end(t, all))
-        })
-        .filter(|(_, _, status)| status.is_open())
-        .collect();
+    // A backdated log counts as progress, but a task created later
+    // wasn't part of the week's open workload.
+    open.retain(|(t, _, _)| lw.existed(t));
 
     let missed: Vec<MissedTask> = open
         .iter()
@@ -302,12 +298,12 @@ pub fn summary_facts(
     let mut slipped: Vec<(Timestamp, SlippedTask)> = Vec::new();
     for t in &tasks {
         let in_week = lw.events(history.of(t.id));
-        // Net change over the week: a deadline moved later and back again
-        // did not slip.
+        // Compare with the original deadline, or the first one assigned
+        // this week. Assigning a date alone or undoing a move is no slip.
         let changes: Vec<(Timestamp, Option<Date>, Option<Date>)> = in_week
             .iter()
             .filter_map(|e| match e.kind {
-                EventKind::DueChanged { from, to } => Some((e.at, from, to)),
+                EventKind::DueChanged { from, to } => Some((e.at, from.or(to), to)),
                 _ => None,
             })
             .collect();
@@ -1010,6 +1006,56 @@ mod tests {
         assert_eq!(f.progressed.len(), 1);
         assert_eq!(f.progressed[0].due_on, Some(date(2026, 11, 20)));
         assert_eq!(f.progressed[0].due_weekday, Some("Friday"));
+    }
+
+    #[test]
+    fn a_new_deadline_can_still_slip_in_the_same_week() {
+        let first = date(2026, 11, 12);
+        let last = date(2026, 11, 16);
+        let events = [
+            due_moved(1, 1, "2026-11-10T09:00:00Z", None, Some(first)),
+            due_moved(2, 1, "2026-11-11T09:00:00Z", Some(first), Some(last)),
+        ];
+        let t = task(1, "Report");
+        assert!(
+            summary_of(&[due(t.clone(), first)], &events[..1])
+                .slipped
+                .is_empty()
+        );
+        let f = summary_of(&[due(t, last)], &events);
+        assert_eq!(f.slipped.len(), 1);
+        let slip = &f.slipped[0];
+        assert_eq!((slip.from, slip.to, slip.times), (first, last, 1));
+    }
+
+    #[test]
+    fn a_backdated_log_counts_as_progress_without_adding_a_missed_deadline() {
+        let t = created(
+            due(task(1, "Late entry"), date(2026, 11, 12)),
+            "2026-11-16T10:00:00Z",
+        );
+        let event = log(1, Some(1), "2026-11-11T10:00:00Z", "Drafted");
+        let f = summary_of(&[t], &[event]);
+        assert_eq!(f.progressed[0].log_lines[0].text, "Drafted");
+        assert!(f.missed.is_empty());
+        assert!(f.added.is_empty());
+    }
+
+    #[test]
+    fn later_deadline_changes_preserve_the_order_of_a_past_summary() {
+        let first = date(2026, 11, 10);
+        let mut tasks = [
+            due(task(1, "First"), first),
+            due(task(2, "Second"), date(2026, 11, 12)),
+        ];
+        let mut events = vec![
+            log(1, Some(1), "2026-11-09T09:00:00Z", "Started"),
+            log(2, Some(2), "2026-11-09T10:00:00Z", "Drafted"),
+        ];
+        let before = summary_of(&tasks, &events);
+        tasks[0].due_on = None;
+        events.push(due_moved(3, 1, "2026-11-16T10:00:00Z", Some(first), None));
+        assert_eq!(summary_of(&tasks, &events), before);
     }
 
     #[test]

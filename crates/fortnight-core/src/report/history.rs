@@ -201,12 +201,14 @@ pub(super) fn shareable(tasks: &[Task]) -> Vec<&Task> {
         .collect()
 }
 
-/// Deadline first (undated last), then list order.
-pub(super) fn sort_by_due(tasks: &mut [&Task]) {
-    tasks.sort_by(|a, b| {
-        let key = |t: &Task| (t.due_on.is_none(), t.due_on, t.position, t.id);
-        key(a)
-            .partial_cmp(&key(b))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+/// Deadline first (undated last), then list order. A summary supplies
+/// the deadlines at the end of its week, a plan the current ones.
+pub(super) fn cmp_due(
+    (a, due_a): (&Task, Option<Date>),
+    (b, due_b): (&Task, Option<Date>),
+) -> std::cmp::Ordering {
+    let key = |t: &Task, due: Option<Date>| (due.is_none(), due, t.position, t.id);
+    key(a, due_a)
+        .partial_cmp(&key(b, due_b))
+        .unwrap_or(std::cmp::Ordering::Equal)
 }

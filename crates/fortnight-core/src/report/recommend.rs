@@ -23,42 +23,45 @@ pub struct RecommendedTask {
 /// keys is not mistaken for "nothing to recommend".
 #[derive(serde::Deserialize)]
 struct RawRecommendation {
-    tasks: Vec<RawTask>,
-}
-
-#[derive(serde::Deserialize)]
-struct RawTask {
-    id: serde_json::Value,
-    #[serde(default)]
-    why: String,
+    tasks: Vec<serde_json::Value>,
 }
 
 /// Parses a `Plan` report's text: one JSON object with a `tasks` list,
 /// possibly wrapped in a code fence or prose (which may contain braces of
 /// its own): the first `{` where such an object starts is used, and
 /// anything after it is ignored. Task ids may be numbers or numeric
-/// strings; duplicates are dropped. `None` when there is no such object.
+/// strings. Invalid entries and duplicates are dropped. Only an explicit
+/// empty list means "nothing to recommend".
 pub fn parse_recommendations(text: &str) -> Option<Recommendation> {
-    let raw = text.match_indices('{').find_map(|(i, _)| {
-        serde_json::Deserializer::from_str(&text[i..])
+    text.match_indices('{').find_map(|(i, _)| {
+        let raw = serde_json::Deserializer::from_str(&text[i..])
             .into_iter::<RawRecommendation>()
             .next()?
-            .ok()
-    })?;
+            .ok()?;
+        read_tasks(raw)
+    })
+}
+
+fn read_tasks(raw: RawRecommendation) -> Option<Recommendation> {
     let had_raw = !raw.tasks.is_empty();
     let mut seen = BTreeSet::new();
     let tasks: Vec<RecommendedTask> = raw
         .tasks
         .into_iter()
         .filter_map(|t| {
-            let id = match &t.id {
+            let id = match t.get("id")? {
                 serde_json::Value::Number(n) => n.as_i64()?,
                 serde_json::Value::String(s) => s.trim().trim_start_matches('#').parse().ok()?,
                 _ => return None,
             };
             seen.insert(id).then(|| RecommendedTask {
                 id,
-                why: t.why.trim().to_string(),
+                why: t
+                    .get("why")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
             })
         })
         .collect();
@@ -156,6 +159,25 @@ mod tests {
             "1. Write report: due Thu\n"
         );
         assert_eq!(recommendations_markdown("plain", &tasks), "plain");
+    }
+
+    #[test]
+    fn malformed_entries_do_not_hide_usable_recommendations() {
+        let mixed = r#"{"tasks":[{},{"id":1,"why":"urgent"},null,{"id":"2","why":null}]}"#;
+        let parsed = parse_recommendations(mixed).unwrap();
+        assert_eq!(parsed.tasks.len(), 2);
+        assert_eq!(
+            (parsed.tasks[0].id, parsed.tasks[0].why.as_str()),
+            (1, "urgent")
+        );
+        assert_eq!((parsed.tasks[1].id, parsed.tasks[1].why.as_str()), (2, ""));
+
+        let bad = r#"{"tasks":[{},null,{"id":"example"}]}"#;
+        assert_eq!(parse_recommendations(bad), None);
+        assert_eq!(
+            parse_recommendations(&format!("{bad}\n{mixed}")),
+            Some(parsed)
+        );
     }
 
     /// Plans stored by older prompt versions also have `focus` and a `day`

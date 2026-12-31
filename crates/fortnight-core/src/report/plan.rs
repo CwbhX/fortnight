@@ -159,7 +159,7 @@ pub fn plan_facts(
         .copied()
         .filter(|t| t.status.is_open())
         .collect();
-    sort_by_due(&mut open);
+    open.sort_by(|a, b| cmp_due((a, a.due_on), (b, b.due_on)));
 
     // Planned for this week or carried over from an earlier day.
     let planned_this_week = |t: &Task| t.planned_for.is_some_and(|d| d <= week_end);
