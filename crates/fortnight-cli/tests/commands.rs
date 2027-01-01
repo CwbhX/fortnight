@@ -168,7 +168,7 @@ fn list_orders_overdue_then_day_then_undated_and_hides_closed() {
     s.set_status(dropped.id, TaskStatus::Dropped).unwrap();
 
     let mut out = Vec::new();
-    commands::list(&s, &ListArgs::default(), wednesday(), &mut out).unwrap();
+    commands::list(&s, &ListArgs::default(), &now(wednesday()), &mut out).unwrap();
     let out = text(out);
     let order: Vec<i64> = out
         .lines()
@@ -187,7 +187,7 @@ fn list_orders_overdue_then_day_then_undated_and_hides_closed() {
         all: true,
         ..ListArgs::default()
     };
-    commands::list(&s, &opts, wednesday(), &mut all).unwrap();
+    commands::list(&s, &opts, &now(wednesday()), &mut all).unwrap();
     let all = text(all);
     assert!(all.contains("finished"));
     assert!(all.contains("dropped"));
@@ -214,7 +214,7 @@ fn list_columns_are_aligned_and_complete() {
         .unwrap();
     s.set_status(longer.id, TaskStatus::Doing).unwrap();
     let mut out = Vec::new();
-    commands::list(&s, &ListArgs::default(), wednesday(), &mut out).unwrap();
+    commands::list(&s, &ListArgs::default(), &now(wednesday()), &mut out).unwrap();
     let out = text(out);
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 3);
@@ -256,7 +256,7 @@ fn list_today_and_week_filters_keep_overdue() {
     s.set_status(closed.id, TaskStatus::Done).unwrap();
     let titles = |opts: ListArgs| -> Vec<String> {
         let mut out = Vec::new();
-        commands::list(&s, &opts, wednesday(), &mut out).unwrap();
+        commands::list(&s, &opts, &now(wednesday()), &mut out).unwrap();
         text(out)
             .lines()
             .skip(1)
@@ -295,6 +295,70 @@ fn list_today_and_week_filters_keep_overdue() {
 }
 
 #[test]
+fn list_all_today_uses_local_completion_for_undated_done_tasks_only() {
+    let dec = date(2026, 12, 31);
+    let jan = date(2027, 1, 1);
+    let when = now_for(Some(dec), TimeZone::get("America/New_York").unwrap()).unwrap();
+    let s = store().at(when.timestamp());
+    let inbox = add_task(&s, "inbox", None);
+    let scheduled = add_task(&s, "scheduled", Some(jan));
+    for t in [inbox, scheduled] {
+        s.set_status(t.id, TaskStatus::Done).unwrap();
+    }
+    let shown = |at: &jiff::ZonedDateTime, all: bool| {
+        let mut out = Vec::new();
+        commands::list(
+            &s,
+            &ListArgs {
+                today: true,
+                all,
+                ..ListArgs::default()
+            },
+            at,
+            &mut out,
+        )
+        .unwrap();
+        text(out)
+    };
+    let local = shown(&when, true);
+    assert!(local.contains("inbox"), "{local}");
+    assert!(!local.contains("scheduled"));
+    assert_eq!(shown(&when, false), "No tasks.\n");
+    let next = shown(&now_for(Some(jan), when.time_zone().clone()).unwrap(), true);
+    assert!(!next.contains("inbox"));
+    assert!(next.contains("scheduled"));
+    // The very same completion was already on January 1 in UTC.
+    assert!(shown(&now(jan), true).contains("inbox"));
+}
+
+#[test]
+fn list_project_matches_unicode_case_and_trims_the_optional_hash_prefix() {
+    let s = store();
+    commands::add(
+        &s,
+        &words("Review #Équipe"),
+        false,
+        wednesday(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    for filter in ["équipe", "#ÉQUIPE", "  # équipe  "] {
+        let mut out = Vec::new();
+        commands::list(
+            &s,
+            &ListArgs {
+                project: Some(filter.into()),
+                ..ListArgs::default()
+            },
+            &now(wednesday()),
+            &mut out,
+        )
+        .unwrap();
+        assert!(text(out).contains("Review"), "{filter}");
+    }
+}
+
+#[test]
 fn list_planned_day_wins_for_ordering() {
     let s = store();
     let a = add_task(&s, "due friday", Some(date(2026, 11, 20)));
@@ -303,7 +367,12 @@ fn list_planned_day_wins_for_ordering() {
     moved.planned_for = Some(date(2026, 11, 19));
     s.update_task(&moved).unwrap();
     let tasks = s.list_tasks().unwrap();
-    let shown = commands::select_tasks(&tasks, &ListArgs::default(), wednesday(), Weekday::Monday);
+    let shown = commands::select_tasks(
+        &tasks,
+        &ListArgs::default(),
+        &now(wednesday()),
+        Weekday::Monday,
+    );
     assert_eq!(shown[0].id, b.id);
     assert_eq!(shown[1].id, a.id);
 }
@@ -350,7 +419,7 @@ fn list_project_filter_is_case_insensitive_and_shows_recurrence_and_private() {
             project: Some("WORK".into()),
             ..ListArgs::default()
         },
-        wednesday(),
+        &now(wednesday()),
         &mut out,
     )
     .unwrap();
@@ -368,7 +437,7 @@ fn list_project_filter_is_case_insensitive_and_shows_recurrence_and_private() {
             project: Some("#home".into()),
             ..ListArgs::default()
         },
-        wednesday(),
+        &now(wednesday()),
         &mut out,
     )
     .unwrap();
@@ -384,7 +453,7 @@ fn list_project_filter_is_case_insensitive_and_shows_recurrence_and_private() {
             project: Some("unknown".into()),
             ..ListArgs::default()
         },
-        wednesday(),
+        &now(wednesday()),
         &mut out,
     )
     .unwrap();
@@ -392,7 +461,7 @@ fn list_project_filter_is_case_insensitive_and_shows_recurrence_and_private() {
 
     // Full list shows `(private)` alone without recurrence.
     let mut out = Vec::new();
-    commands::list(&s, &ListArgs::default(), wednesday(), &mut out).unwrap();
+    commands::list(&s, &ListArgs::default(), &now(wednesday()), &mut out).unwrap();
     let out = text(out);
     assert!(out.contains("no project (private)"), "{out}");
 }
@@ -400,7 +469,7 @@ fn list_project_filter_is_case_insensitive_and_shows_recurrence_and_private() {
 #[test]
 fn empty_list_says_so() {
     let mut out = Vec::new();
-    commands::list(&store(), &ListArgs::default(), wednesday(), &mut out).unwrap();
+    commands::list(&store(), &ListArgs::default(), &now(wednesday()), &mut out).unwrap();
     assert_eq!(text(out), "No tasks.\n");
 }
 

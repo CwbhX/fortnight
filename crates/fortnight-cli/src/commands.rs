@@ -102,35 +102,49 @@ pub fn add(
 /// planned day, then undated. Within a day, higher priority first, then
 /// manual order. `--today` is the Today tab's list (planned for today,
 /// carried over or with no planned day) plus overdue tasks; with `--all` it
-/// adds the tasks closed that were planned for today.
+/// adds closed tasks planned for today and undated tasks completed today
+/// in the local time zone.
 pub fn select_tasks(
     tasks: &[Task],
     opts: &ListArgs,
-    today: Date,
+    now: &ZonedDateTime,
     week_start: Weekday,
 ) -> Vec<Task> {
+    let today = now.date();
     let this_week = week::week_containing(today, week_start);
     let project_filter = opts.project.as_deref().map(|raw| {
         let trimmed = raw.trim();
-        trimmed.strip_prefix('#').unwrap_or(trimmed)
+        trimmed
+            .strip_prefix('#')
+            .unwrap_or(trimmed)
+            .trim()
+            .to_lowercase()
     });
     let mut shown: Vec<Task> = tasks
         .iter()
         .filter(|t| opts.all || t.status.is_open())
         .filter(|t| {
-            project_filter.is_none_or(|want| {
+            project_filter.as_deref().is_none_or(|want| {
                 t.project
                     .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(want))
+                    .is_some_and(|p| p.trim().to_lowercase() == want)
             })
         })
         .filter(|t| {
             if opts.week {
                 t.is_overdue(today) || t.day().is_some_and(|d| this_week.contains(d))
             } else if opts.today {
-                t.on_today_list(today)
-                    || t.is_overdue(today)
-                    || (!t.status.is_open() && t.day() == Some(today))
+                if t.status.is_open() {
+                    t.on_today_list(today) || t.is_overdue(today)
+                } else {
+                    // As in Today, a completed inbox task has no planned
+                    // day, so it appears on its local completion date.
+                    t.day() == Some(today)
+                        || (t.is_done()
+                            && t.day().is_none()
+                            && t.completed_at
+                                .is_some_and(|at| now.time_zone().to_datetime(at).date() == today))
+                }
             } else {
                 true
             }
@@ -227,10 +241,15 @@ pub fn format_list(tasks: &[Task]) -> String {
 }
 
 /// `list`.
-pub fn list(store: &dyn Store, opts: &ListArgs, today: Date, out: &mut dyn Write) -> CliResult<()> {
+pub fn list(
+    store: &dyn Store,
+    opts: &ListArgs,
+    now: &ZonedDateTime,
+    out: &mut dyn Write,
+) -> CliResult<()> {
     let settings = store.load_settings()?;
     let tasks = store.list_tasks()?;
-    let shown = select_tasks(&tasks, opts, today, settings.schedule.week_start);
+    let shown = select_tasks(&tasks, opts, now, settings.schedule.week_start);
     out.write_all(format_list(&shown).as_bytes())?;
     Ok(())
 }

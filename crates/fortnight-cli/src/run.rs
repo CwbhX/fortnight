@@ -119,7 +119,7 @@ fn execute(cli: Cli, out: &mut dyn Write) -> CliResult<()> {
     let store = &store;
     match cli.command {
         Command::Add { words, private } => commands::add(store, &words, private, today, out),
-        Command::List(opts) => commands::list(store, &opts, today, out),
+        Command::List(opts) => commands::list(store, &opts, &now, out),
         Command::Done { ids, undo } => commands::done(store, &ids, undo, today, out),
         Command::Delete { ids, forever } => commands::delete(store, &ids, forever, out),
         Command::Edit(opts) => commands::edit(store, &opts, today, out),
