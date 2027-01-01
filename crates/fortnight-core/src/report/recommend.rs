@@ -80,23 +80,34 @@ pub fn recommendations_markdown(text: &str, tasks: &[Task]) -> String {
     let Some(rec) = parse_recommendations(text) else {
         return text.to_string();
     };
-    let mut md = String::new();
-    let mut n = 0;
-    for r in &rec.tasks {
-        let Some(task) = tasks.iter().find(|t| t.id == r.id) else {
-            continue;
-        };
-        n += 1;
-        let _ = write!(md, "{n}. {}", task.title);
-        if !r.why.is_empty() {
-            let _ = write!(md, ": {}", r.why);
+    rec.markdown(|id| tasks.iter().find(|t| t.id == id).map(|t| &t.title))
+}
+
+impl Recommendation {
+    /// The terminal looks up current titles. Archived reports can instead
+    /// use the titles saved alongside the recommendations.
+    pub(crate) fn markdown<T: std::fmt::Display>(
+        &self,
+        title: impl Fn(TaskId) -> Option<T>,
+    ) -> String {
+        let mut md = String::new();
+        let mut n = 0;
+        for r in &self.tasks {
+            let Some(name) = title(r.id) else {
+                continue;
+            };
+            n += 1;
+            let _ = write!(md, "{n}. {name}");
+            if !r.why.is_empty() {
+                let _ = write!(md, ": {}", r.why);
+            }
+            md.push('\n');
         }
-        md.push('\n');
+        if n == 0 {
+            md.push_str("Nothing to recommend.\n");
+        }
+        md
     }
-    if n == 0 {
-        md.push_str("Nothing to recommend.\n");
-    }
-    md
 }
 
 #[cfg(test)]

@@ -43,8 +43,9 @@ impl ExportFormat {
     }
 }
 
-/// Everything: every task (private ones included, marked), every event and
-/// every report version. `today` labels the export ("Exported 2026-11-16").
+/// JSON includes every task, event and report version. Markdown includes
+/// all tasks and log lines, plus one report per week and kind.
+/// `today` labels the export ("Exported 2026-11-16").
 /// `tz` is the local time zone the Markdown's dates and times are shown in;
 /// the JSON does not depend on it.
 pub fn export_all(
@@ -219,12 +220,33 @@ fn all_markdown(
             notes.push("edited".into());
         }
         if let Some(model) = &latest.model {
-            notes.push(format!("model {model}"));
+            notes.push(format!("model {}", inline_text(model)));
         }
         if !notes.is_empty() {
             out.push_str(&format!("_{}_\n\n", notes.join(" · ")));
         }
         push_report_body(&mut out, latest, tasks);
+    }
+    out
+}
+
+/// Plain text inside Markdown labels. A title pasted from several lines
+/// must not end the list item or turn into a heading, link or HTML tag.
+fn inline_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (i, line) in text.trim().lines().enumerate() {
+        if i != 0 {
+            out.push(' ');
+        }
+        for ch in line.chars() {
+            if matches!(
+                ch,
+                '\\' | '*' | '_' | '`' | '[' | ']' | '<' | '>' | '&' | '~'
+            ) {
+                out.push('\\');
+            }
+            out.push(if ch == '\r' { ' ' } else { ch });
+        }
     }
     out
 }
@@ -236,7 +258,7 @@ fn push_task(out: &mut String, task: &Task, logs: Option<&Vec<&Event>>, tz: &Tim
         TaskStatus::Done => "[x]",
         TaskStatus::Dropped => "[-]",
     };
-    let mut line = format!("- {mark} **{}**", task.title);
+    let mut line = format!("- {mark} **{}**", inline_text(&task.title));
     if task.private {
         line.push_str(" (private)");
     }
@@ -245,7 +267,7 @@ fn push_task(out: &mut String, task: &Task, logs: Option<&Vec<&Event>>, tz: &Tim
         parts.push("in progress".into());
     }
     if let Some(p) = &task.project {
-        parts.push(format!("project: {p}"));
+        parts.push(format!("project: {}", inline_text(p)));
     }
     if let Some(d) = task.due_on {
         parts.push(format!("due: {d}"));
@@ -275,7 +297,7 @@ fn push_task(out: &mut String, task: &Task, logs: Option<&Vec<&Event>>, tz: &Tim
     out.push_str(&line);
     out.push('\n');
 
-    let notes = task.notes.trim();
+    let notes = task.notes.trim_end();
     if !notes.is_empty() {
         for l in notes.lines() {
             if l.trim().is_empty() {
@@ -306,13 +328,13 @@ fn report_heading(report: &Report) -> String {
 }
 
 /// The report's text (edit preferred), or its error if it failed.
-/// Plan reports store JSON and are rendered as a numbered list against `tasks`.
+/// Plan reports store JSON and are rendered as a numbered list.
 fn push_report_body(out: &mut String, report: &Report, tasks: &[Task]) {
     let text = report.text().filter(|t| !t.trim().is_empty());
     match text {
         Some(text) => {
             let rendered = if report.kind == ReportKind::Plan {
-                crate::report::recommendations_markdown(text, tasks)
+                plan_markdown(text, &report.digest_json, tasks)
             } else {
                 text.to_string()
             };
@@ -329,6 +351,29 @@ fn push_report_body(out: &mut String, report: &Report, tasks: &[Task]) {
         let error = report.error.as_deref().unwrap_or("no error recorded");
         out.push_str(&format!("**Failed:** {error}\n"));
     }
+}
+
+/// Use the titles at generation time, even for tasks since renamed or
+/// removed. Older reports may have no readable snapshot.
+fn plan_markdown(text: &str, digest: &str, tasks: &[Task]) -> String {
+    let Some(rec) = crate::report::parse_recommendations(text) else {
+        return text.to_string();
+    };
+    let facts = serde_json::from_str::<crate::report::PlanFacts>(digest).ok();
+    rec.markdown(|id| {
+        let title = if let Some(f) = &facts {
+            f.overdue
+                .iter()
+                .chain(&f.due_this_week)
+                .chain(&f.due_soon)
+                .chain(&f.undated)
+                .find(|t| t.id == id)
+                .map(|t| &t.title)
+        } else {
+            tasks.iter().find(|t| t.id == id).map(|t| &t.title)
+        };
+        title.map(|t| inline_text(t))
+    })
 }
 
 /// Indent every line after the first, so multi-line text stays inside its
@@ -559,6 +604,56 @@ mod tests {
         assert_eq!(md.matches("(private)").count(), 1);
         assert!(md.contains("- [x] **Shipped it**"));
         assert!(md.contains("- [-] **Never mind**"));
+    }
+
+    #[test]
+    fn markdown_keeps_literal_task_fields_and_note_indentation() {
+        let mut t = task(1, "Check *stars* and <tags>\r\n# next");
+        t.project = Some("[ops](url)".into());
+        t.notes = "  - [ ] nested\r\n    - [x] child\r\n".into();
+        let md = all_markdown(&[t], &[], &[], TODAY, &TimeZone::UTC);
+        assert!(
+            md.contains(r"**Check \*stars\* and \<tags\> # next** · project: \[ops\](url)"),
+            "{md}"
+        );
+        assert!(
+            md.contains("\n    - [ ] nested\n      - [x] child\n"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn plan_export_keeps_historical_titles_after_renaming_or_deleting_tasks() {
+        use crate::domain::{Settings, WeekRef};
+        let original = [task(1, "Original name"), task(2, "Old *title*")];
+        let mut plan = report(
+            1,
+            ReportKind::Plan,
+            TODAY,
+            "2026-11-16T08:00:00Z",
+            r#"{"tasks":[{"id":1},{"id":2,"why":"due soon"},{"id":3}]}"#,
+        );
+        plan.digest_json = crate::report::prepare_plan(
+            &original,
+            &[],
+            WeekRef::new(TODAY),
+            TODAY,
+            &Settings::default(),
+        )
+        .digest_json;
+        // A stray id in an old reply must not pick up a task created later.
+        let current = [task(1, "New name"), task(3, "Added later")];
+        assert_eq!(
+            crate::report::recommendations_markdown(plan.text().unwrap(), &current),
+            "1. New name\n2. Added later\n"
+        );
+        let md = all_markdown(&current, &[], &[plan], TODAY, &TimeZone::UTC);
+        assert_eq!(md.matches("Added later").count(), 1);
+        assert!(
+            md.contains("1. Original name\n2. Old \\*title\\*: due soon\n"),
+            "{md}"
+        );
+        assert!(md.contains("**New name**"), "{md}");
     }
 
     #[test]
