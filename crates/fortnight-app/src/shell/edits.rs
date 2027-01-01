@@ -442,6 +442,16 @@ impl Ready {
         }
     }
 
+    /// Save pending notes before closing or exporting, retaining failed edits.
+    pub(crate) fn flush_day_notes(&mut self) -> bool {
+        for (day, text) in self.day_view.flush_notes() {
+            if !self.save_notes(day, &text) {
+                self.day_view.notes_unsaved(day, text);
+            }
+        }
+        !self.day_view.notes_pending()
+    }
+
     /// Saves a day's notes: its free-standing log lines are replaced by one
     /// holding `notes` (none if it is empty), stamped when the first of
     /// them was, else now on today, else noon on that day. Nothing is

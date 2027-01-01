@@ -757,12 +757,7 @@ impl Ready {
             Message::CloseRequested => {
                 // Flush any pending day notes before quitting so last-second
                 // typing is never lost.
-                for (day, text) in self.day_view.flush_notes() {
-                    if !self.save_notes(day, &text) {
-                        self.day_view.notes_unsaved(day, text);
-                    }
-                }
-                if self.day_view.notes_pending() {
+                if !self.flush_day_notes() {
                     // Leave the window open with the save error and let the
                     // usual autosave retry the days that failed.
                     return Task::none();
@@ -1132,6 +1127,47 @@ mod tests {
     use super::*;
 
     use jiff::civil::date;
+
+    #[test]
+    fn settings_export_includes_pending_notes_and_external_writes() {
+        use fortnight_app::views::rich_notes;
+        use fortnight_core::{domain::NewTask, export::ExportFormat};
+        let dir = std::env::temp_dir().join(format!(
+            "fortnight-export-{}-{}",
+            std::process::id(),
+            Timestamp::now().as_nanosecond()
+        ));
+        let mut app = Ready::open_in(dir.clone()).unwrap();
+        app.tab = Tab::Today;
+        app.refresh();
+        let other = SqliteStore::open(&datadir::db_path(&dir)).unwrap();
+        other
+            .add_task(NewTask {
+                title: "Added by CLI".into(),
+                ..NewTask::default()
+            })
+            .unwrap();
+        let export = |app: &mut Ready| {
+            let _ = app.settings_action(settings::Action::Export(ExportFormat::Json));
+            let path = std::fs::read_dir(dir.join("exports"))
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap()
+                .path();
+            std::fs::read_to_string(path).unwrap()
+        };
+        assert!(export(&mut app).contains("Added by CLI"));
+        app.day_view
+            .update(day::Message::EditDayNotes(rich_notes::Action::Insert(
+                "Last minute note".into(),
+            )));
+        assert!(export(&mut app).contains("Last minute note"));
+        assert!(!app.day_view.notes_pending());
+        drop(other);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn close_retries_unsaved_notes_after_a_stale_log_write_fails() {

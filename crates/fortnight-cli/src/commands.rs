@@ -819,20 +819,18 @@ pub async fn run_due(
 /// `export`: everything, to `dest` or to `out`. `now` gives the export's
 /// date and the time zone of the Markdown's dates and times.
 pub fn export(
-    store: &dyn Store,
+    store: &fortnight_core::sqlite::SqliteStore,
     format: ExportFormat,
     now: &ZonedDateTime,
     dest: Option<&Path>,
     out: &mut dyn Write,
 ) -> CliResult<()> {
-    let tasks = store.list_tasks()?;
-    let events = store.events_between(Timestamp::MIN, Timestamp::MAX)?;
-    let reports = store.all_reports()?;
+    let snapshot = store.export_snapshot()?;
     let text = export::export_all(
         format,
-        &tasks,
-        &events,
-        &reports,
+        &snapshot.tasks,
+        &snapshot.events,
+        &snapshot.reports,
         now.date(),
         now.time_zone(),
     );

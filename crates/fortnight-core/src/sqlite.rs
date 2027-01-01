@@ -139,6 +139,13 @@ const EVENT_COLUMNS: &str = "id, task_id, at, kind, payload";
 const REPORT_COLUMNS: &str = "id, kind, week_start, status, digest_json, content_md, edited_md, \
      model, endpoint_host, prompt_version, error, created_at";
 
+/// Everything needed to render an export, read at one point in time.
+pub struct ExportSnapshot {
+    pub tasks: Vec<Task>,
+    pub events: Vec<Event>,
+    pub reports: Vec<Report>,
+}
+
 pub struct SqliteStore {
     conn: Connection,
     /// What "now" is for what this store writes, if not the real time.
@@ -156,6 +163,20 @@ impl SqliteStore {
     pub fn at(mut self, now: Timestamp) -> Self {
         self.now = Some(now);
         self
+    }
+
+    /// Another process can write between individual queries. Keep a single
+    /// read transaction until all three lists are loaded, then release it
+    /// before rendering the export or writing the file.
+    pub fn export_snapshot(&self) -> StoreResult<ExportSnapshot> {
+        let tx = self.conn.unchecked_transaction().map_err(db)?;
+        let snapshot = ExportSnapshot {
+            tasks: self.list_tasks()?,
+            events: self.events_between(Timestamp::MIN, Timestamp::MAX)?,
+            reports: self.all_reports()?,
+        };
+        tx.commit().map_err(db)?;
+        Ok(snapshot)
     }
 
     /// Refresh a complete history after local writes that only append events.

@@ -116,7 +116,7 @@ fn execute(cli: Cli, out: &mut dyn Write) -> CliResult<()> {
         Some(_) => store.at(now.timestamp()),
         None => store,
     };
-    let store: &dyn Store = &store;
+    let store = &store;
     match cli.command {
         Command::Add { words, private } => commands::add(store, &words, private, today, out),
         Command::List(opts) => commands::list(store, &opts, today, out),

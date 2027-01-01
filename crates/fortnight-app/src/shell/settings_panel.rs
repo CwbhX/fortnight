@@ -145,18 +145,22 @@ impl Ready {
     /// Writes a full Markdown or JSON export into `<data_dir>/exports/`.
     fn export_data(&mut self, format: fortnight_core::export::ExportFormat) {
         let today = self.today();
-        let reports = match self.store.all_reports() {
-            Ok(r) => r,
+        if !self.flush_day_notes() {
+            self.export_status = Some(Err("Save the pending notes before exporting.".into()));
+            return;
+        }
+        let snapshot = match self.store.export_snapshot() {
+            Ok(snapshot) => snapshot,
             Err(e) => {
-                self.export_status = Some(Err(format!("Could not read reports: {e}")));
+                self.export_status = Some(Err(format!("Could not read the data: {e}")));
                 return;
             }
         };
         let content = fortnight_core::export::export_all(
             format,
-            &self.tasks,
-            &self.events,
-            &reports,
+            &snapshot.tasks,
+            &snapshot.events,
+            &snapshot.reports,
             today,
             &self.tz,
         );
