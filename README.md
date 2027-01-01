@@ -70,14 +70,14 @@ Tasks also support subtasks, notes, a private flag, and priority suggestions as 
 </picture>
 
 <details>
-<summary>Keyboard shortcuts (press <code>?</code> in-app anytime)</summary>
+<summary>Keyboard shortcuts (press <code>?</code> in a main view)</summary>
 
 | Key | Action |
 |---|---|
 | `1` `2` `3` | Today, Week, Month |
 | `←` `→` | Previous / next day, week, or month |
 | `T` | Jump to today |
-| `N` or `Cmd/Ctrl+N` | Focus quick-add bar |
+| `N` or `Cmd/Ctrl+N` | In Week, open a new task for the selected day. In Today or Month, focus Today’s quick-add bar. |
 | `/` or `Cmd/Ctrl+F` | Search and filter by project |
 | `↑` `↓` | Move selection in Today or Search |
 | `Space` | Toggle task complete |
@@ -138,11 +138,20 @@ Each key belongs to the host you saved it for and is never sent to another host.
 
 ## CLI
 
-`fortnight-cli` works directly on the same database without opening a window, and the desktop app picks up changes automatically:
+`fortnight-cli` works directly on the same database without opening a window. The desktop app picks up changes automatically. When another process writes to the database, the app clears its undo and redo history to protect those changes.
+
+After building from source, run `./target/release/fortnight-cli` from the repository root (`.\target\release\fortnight-cli.exe` on Windows). Quote quick-add text so your shell passes tokens like `#work`, `~2h`, and `!` through unchanged.
 
 ```sh
+./target/release/fortnight-cli add 'Write Q4 report today due:+2d #work ~2h ! every:weekly'
+./target/release/fortnight-cli list --today
+```
+
+The command reference assumes `fortnight-cli` is on your `PATH`.
+
+```text
 fortnight-cli add [--private] <quick-add text...>
-fortnight-cli list [--all] [--today] [--week] [--project <name>]
+fortnight-cli list [--all] [--today | --week] [--project <name>]
 fortnight-cli done <id>... [--undo]
 fortnight-cli edit <id> [options]        # see `fortnight-cli edit --help`
 fortnight-cli delete <id>... [--forever]
@@ -153,7 +162,11 @@ fortnight-cli run-due
 fortnight-cli export [--format md|json] [--out <path>]
 ```
 
-Pass `--data-dir <path>` anywhere to use another folder (useful alongside `Fortnight.app`). For `summary` and `plan`, `--facts` prints what would be sent without calling a model. For these and `run-due`, you can override endpoint settings with flags (`--protocol`, `--base-url`, `--model`, `--keyless`, `--password-stdin`) or environment variables. The saved key is not used when these point to another host; pass that host's key in `FORTNIGHT_LLM_API_KEY`. `run-due` regenerates a summary if its tasks have changed, but never replaces one you edited.
+Pass `--data-dir <path>` anywhere to use another folder (useful alongside `Fortnight.app`). Use either `list --today` or `list --week` to filter by date.
+
+Only `summary` and `plan` support `--facts`. It prints a Markdown overview without calling a model. The model request can include additional details such as task notes that the overview omits.
+
+For `summary`, `plan`, and `run-due`, you can override endpoint settings with flags (`--protocol`, `--base-url`, `--model`, `--keyless`, `--password-stdin`) or environment variables. If you switch hosts, pass the new host's key in `FORTNIGHT_LLM_API_KEY`. Fortnight keeps the saved key tied to its original host. `run-due` regenerates a summary if its tasks have changed, but never replaces one you edited.
 
 <details>
 <summary>Environment variables</summary>
