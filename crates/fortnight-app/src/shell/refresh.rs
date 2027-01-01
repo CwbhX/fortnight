@@ -134,12 +134,7 @@ impl Ready {
         }
 
         if self.search_open {
-            let logs = self.logs();
-            self.search_view.load(SearchData {
-                tasks: self.tasks.clone(),
-                logs,
-                today,
-            });
+            self.load_search(today);
         }
 
         if self.settings_open {
@@ -158,6 +153,16 @@ impl Ready {
                 ollama: self.ollama.clone(),
             });
         }
+    }
+
+    pub(crate) fn load_search(&mut self, today: jiff::civil::Date) {
+        let logs = self.logs();
+        self.search_view.load(SearchData {
+            tasks: self.tasks.clone(),
+            logs,
+            today,
+            tz: self.tz.clone(),
+        });
     }
 
     /// The free-standing log lines (day notes), each on its local date.

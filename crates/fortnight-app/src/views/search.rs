@@ -6,6 +6,7 @@
 //! with the keyboard or mouse.
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use fortnight_core::domain::{Task, TaskId, TaskStatus};
 use iced::widget::text::Wrapping;
@@ -54,6 +55,8 @@ pub struct SearchData {
     pub tasks: Vec<Task>,
     pub logs: Vec<LogLine>,
     pub today: Date,
+    /// Local completion dates for tasks without a planned day.
+    pub tz: jiff::tz::TimeZone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +81,7 @@ enum SearchResult {
 pub struct SearchView {
     data: Option<SearchData>,
     query: String,
+    /// Trimmed, lowercase project key. Chips keep their original spelling.
     selected_project: Option<String>,
     include_all: bool,
     selected: usize,
@@ -105,10 +109,7 @@ impl SearchView {
         self.projects = distinct_projects(&data.tasks);
         // Clear the project filter if that project no longer exists.
         if let Some(selected) = &self.selected_project
-            && !self
-                .projects
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(selected))
+            && !self.projects.iter().any(|p| project_key(p) == *selected)
         {
             self.selected_project = None;
         }
@@ -151,10 +152,8 @@ impl SearchView {
                 Action::None
             }
             Message::SelectProject(project) => {
-                self.selected_project = match (&self.selected_project, project) {
-                    (Some(cur), Some(next)) if cur.eq_ignore_ascii_case(&next) => None,
-                    (_, next) => next,
-                };
+                let next = project.map(|p| project_key(&p));
+                self.selected_project = next.filter(|p| Some(p) != self.selected_project.as_ref());
                 self.selected = 0;
                 self.recompute();
                 Action::None
@@ -190,7 +189,7 @@ impl SearchView {
         let terms: Vec<String> = self
             .query
             .split_whitespace()
-            .map(|w| w.to_ascii_lowercase())
+            .map(str::to_lowercase)
             .collect();
 
         let mut matched_tasks: Vec<&Task> = data
@@ -201,7 +200,7 @@ impl SearchView {
                 Some(proj) => t
                     .project
                     .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(proj)),
+                    .is_some_and(|p| project_key(p) == *proj),
                 None => true,
             })
             .filter(|t| task_matches(t, &terms))
@@ -210,7 +209,16 @@ impl SearchView {
         matched_tasks.sort_by(|a, b| compare_tasks(a, b, data.today));
 
         for task in matched_tasks.into_iter().take(MAX_RESULTS) {
-            let day = task.day().or(task.due_on).unwrap_or(data.today);
+            // Match the Day view. Deadlines never place a task on a day.
+            // Deleted tasks are visible on every day.
+            let day = match (task.day(), task.status) {
+                (Some(day), _) => day,
+                (None, TaskStatus::Done) => task
+                    .completed_at
+                    .map(|at| data.tz.to_datetime(at).date())
+                    .unwrap_or(data.today),
+                _ => data.today,
+            };
             let overdue = task.is_overdue(data.today);
             let date_label = task_date_label(task, data.today);
             self.results.push(SearchResult::Task {
@@ -303,7 +311,7 @@ impl SearchView {
                 let active = self
                     .selected_project
                     .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(project));
+                    .is_some_and(|p| p == project_key(project));
                 let name = project.clone();
                 chips = chips.push(
                     button(text(format!("#{project}")).size(theme::TEXT_SMALL))
@@ -485,37 +493,31 @@ fn result_row<'a>(item: &'a SearchResult, index: usize, selected: bool) -> Eleme
         .into()
 }
 
+fn project_key(project: &str) -> String {
+    project.trim().to_lowercase()
+}
+
 fn distinct_projects(tasks: &[Task]) -> Vec<String> {
-    let mut projects: Vec<String> = Vec::new();
+    let mut projects = BTreeMap::new();
     for task in tasks {
-        let Some(p) = task.project.as_deref().map(str::trim) else {
-            continue;
-        };
-        if p.is_empty() {
-            continue;
-        }
-        if !projects
-            .iter()
-            .any(|existing| existing.eq_ignore_ascii_case(p))
+        if let Some(p) = task.project.as_deref().map(str::trim)
+            && !p.is_empty()
         {
-            projects.push(p.to_string());
+            projects
+                .entry(project_key(p))
+                .or_insert_with(|| p.to_owned());
         }
     }
-    projects.sort_by_key(|p| p.to_ascii_lowercase());
-    projects
+    projects.into_values().collect()
 }
 
 fn task_matches(task: &Task, terms: &[String]) -> bool {
     if terms.is_empty() {
         return true;
     }
-    let title = task.title.to_ascii_lowercase();
-    let project = task
-        .project
-        .as_deref()
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_default();
-    let notes = task.notes.to_ascii_lowercase();
+    let title = task.title.to_lowercase();
+    let project = task.project.as_deref().map(project_key).unwrap_or_default();
+    let notes = task.notes.to_lowercase();
     terms.iter().all(|term| {
         if let Some(tag) = term.strip_prefix('#') {
             if tag.is_empty() {
@@ -530,13 +532,9 @@ fn task_matches(task: &Task, terms: &[String]) -> bool {
 }
 
 fn log_matches(log: &LogLine, terms: &[String]) -> bool {
-    let text = log.text.to_ascii_lowercase();
+    let text = log.text.to_lowercase();
     let date_iso = log.date.to_string();
-    let date_human = log
-        .date
-        .strftime("%a %-d %b %Y")
-        .to_string()
-        .to_ascii_lowercase();
+    let date_human = log.date.strftime("%a %-d %b %Y").to_string().to_lowercase();
     terms
         .iter()
         .all(|term| text.contains(term) || date_iso.contains(term) || date_human.contains(term))
@@ -548,7 +546,7 @@ fn make_snippet(text: &str, terms: &[String]) -> String {
         .map(str::trim)
         .find(|line| {
             !line.is_empty() && {
-                let lower = line.to_ascii_lowercase();
+                let lower = line.to_lowercase();
                 terms.iter().any(|t| lower.contains(t))
             }
         })
@@ -720,7 +718,73 @@ mod tests {
             tasks: vec![t1, t2, t3, t4],
             logs,
             today: TODAY,
+            tz: jiff::tz::TimeZone::UTC,
         }
+    }
+
+    #[test]
+    fn unplanned_tasks_open_where_the_day_view_lists_them() {
+        let mut data = sample_data();
+        data.tz = jiff::tz::TimeZone::get("America/New_York").unwrap();
+        let mut t = task(1, "Inbox", TaskStatus::Todo);
+        t.planned_for = None;
+        t.due_on = Some(date(2026, 12, 2));
+        data.tasks = vec![t];
+        let mut v = SearchView::new();
+        v.load(data.clone());
+        assert_eq!(
+            v.activate_selected(),
+            Action::OpenTask { id: 1, day: TODAY }
+        );
+
+        v.update(Message::SetIncludeAll(true));
+        data.tasks[0].status = TaskStatus::Done;
+        data.tasks[0].completed_at = Some("2026-11-24T03:00:00Z".parse().unwrap());
+        v.load(data.clone());
+        assert_eq!(
+            v.activate_selected(),
+            Action::OpenTask {
+                id: 1,
+                day: date(2026, 11, 23)
+            }
+        );
+
+        data.tasks[0].planned_for = Some(date(2026, 11, 21));
+        v.load(data);
+        assert_eq!(
+            v.activate_selected(),
+            Action::OpenTask {
+                id: 1,
+                day: date(2026, 11, 21)
+            }
+        );
+    }
+
+    #[test]
+    fn unicode_search_and_chips_agree_on_case_and_project_spacing() {
+        let mut data = sample_data();
+        data.tasks[0].project = Some("  Équipe  ".into());
+        data.tasks[1].project = Some("équipe".into());
+        data.tasks[0].title = "CAFÉ".into();
+        data.tasks[0].notes = "КНИГА".into();
+        data.logs[0].text = "Introduction\nCAFÉ".into();
+        let mut v = SearchView::new();
+        v.load(data);
+        v.update(Message::QueryChanged("café #équipe книга".into()));
+        assert_eq!(
+            v.activate_selected(),
+            Action::OpenTask { id: 1, day: TODAY }
+        );
+        v.update(Message::QueryChanged("café".into()));
+        assert!(
+            matches!(&v.results[1], SearchResult::DayNote { snippet, .. } if snippet == "CAFÉ")
+        );
+        v.reset();
+        assert_eq!(v.projects, ["Core", "Ideas", "Équipe"]);
+        v.update(Message::SelectProject(Some("Équipe".into())));
+        assert_eq!(v.results.len(), 2);
+        v.update(Message::SelectProject(Some("équipe".into())));
+        assert!(v.selected_project.is_none());
     }
 
     #[test]

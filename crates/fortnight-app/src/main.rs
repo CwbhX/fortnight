@@ -45,7 +45,7 @@ use fortnight_app::theme;
 use fortnight_app::top_bar::{self, LockIcon, Tab};
 use fortnight_app::views::day::{self, DayView};
 use fortnight_app::views::month::{self, MonthView};
-use fortnight_app::views::search::{self, SearchData, SearchView};
+use fortnight_app::views::search::{self, SearchView};
 use fortnight_app::views::settings::{
     self, KeyState, SettingsView, UnlockAction, UnlockMessage, UnlockView,
 };
@@ -593,13 +593,7 @@ impl Ready {
         self.shortcuts_open = false;
         self.search_open = true;
         self.search_view.reset();
-        let today = self.today();
-        let logs = self.events_as_logs();
-        self.search_view.load(SearchData {
-            tasks: self.tasks.clone(),
-            logs,
-            today,
-        });
+        self.load_search(self.today());
         SearchView::focus().map(Message::Search)
     }
 
@@ -630,19 +624,6 @@ impl Ready {
                 self.show(Tab::Today, Some(day))
             }
         }
-    }
-
-    fn events_as_logs(&self) -> Vec<day::LogLine> {
-        self.events
-            .iter()
-            .filter(|e| e.task_id.is_none())
-            .filter_map(|e| {
-                Some(day::LogLine {
-                    date: self.tz.to_datetime(e.at).date(),
-                    text: e.log_text()?.to_string(),
-                })
-            })
-            .collect()
     }
 
     // ---- update ----
