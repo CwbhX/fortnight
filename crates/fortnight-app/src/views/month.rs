@@ -133,6 +133,14 @@ impl MonthView {
             self.previous = None;
         }
         self.by_day = ByDay::new(&data.tasks);
+        // The badge can disappear after a deadline edit or a change to
+        // the first weekday, even while the selected month stays the same.
+        self.open_due = self.open_due.filter(|day| {
+            self.by_day.due.contains_key(day)
+                && month_weeks(data.month, data.week_start)
+                    .iter()
+                    .any(|week| week.contains(*day))
+        });
         self.data = Some(data);
     }
 
@@ -559,7 +567,7 @@ fn due_dropdown<'a>(due: Vec<&Task>, today: Date) -> Element<'a, Message> {
     let heading = text(format!("{done} of {} done", due.len()))
         .size(TITLE_SIZE)
         .style(theme::muted);
-    let mut list = Column::new().spacing(4).push(heading);
+    let mut list = Column::new().spacing(4);
     for t in due {
         let line = TitleLine {
             title: t.title.clone(),
@@ -574,7 +582,11 @@ fn due_dropdown<'a>(due: Vec<&Task>, today: Date) -> Element<'a, Message> {
             theme::Cell::default(),
         ));
     }
-    container(list.width(Fill))
+    // Keep the count visible when the list exceeds the height of the grid.
+    let cards = scrollable(list.width(Fill)).direction(scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new().width(4).scroller_width(4),
+    ));
+    container(column![heading, cards].spacing(4))
         .padding(10)
         .width(DROPDOWN_WIDTH)
         .style(theme::overlay_panel)
@@ -1054,6 +1066,58 @@ mod tests {
         assert_eq!(due_done(&by_day.due(&tasks, date(2026, 11, 19))), None);
         assert_eq!(DueDone { due: 3, done: 3 }.percent(), 100);
         assert_eq!(DueDone { due: 3, done: 2 }.percent(), 66);
+    }
+
+    #[test]
+    fn a_long_due_list_scrolls_inside_the_dropdown() {
+        use iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+        use iced::{Event, Rectangle, mouse};
+        let renderer = iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+            theme::FONT,
+            iced::Pixels(theme::TEXT_BODY),
+        ));
+        let task = task(1, "item", TODAY, TaskStatus::Todo);
+        let mut panel = due_dropdown(vec![&task; 50], TODAY);
+        let mut tree = Tree::new(&panel);
+        let window = Size::new(DROPDOWN_WIDTH, 240.0);
+        let limits = layout::Limits::new(Size::ZERO, window);
+        let node = panel.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        panel.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -3.0 },
+            }),
+            Layout::new(&node),
+            mouse::Cursor::Available(Point::new(80.0, 100.0)),
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &Rectangle::with_size(window),
+        );
+        assert!(shell.is_event_captured());
+    }
+
+    #[test]
+    fn a_disappearing_badge_closes_its_dropdown() {
+        let mut view = MonthView::new();
+        let mut month = data();
+        let day = date(2026, 10, 31); // Shown in November with Monday weeks, hidden with Sunday weeks.
+        let mut item = task(1, "work", TODAY, TaskStatus::Todo);
+        item.due_on = Some(day);
+        month.tasks.push(item);
+        view.load(month.clone());
+        view.update(Message::ToggleDue(day));
+        month.week_start = Weekday::Sunday;
+        view.load(month.clone());
+        assert_eq!(view.open_due, None);
+        month.week_start = Weekday::Monday;
+        view.load(month.clone());
+        view.update(Message::ToggleDue(day));
+        month.tasks.clear();
+        view.load(month);
+        assert_eq!(view.open_due, None);
     }
 
     #[test]

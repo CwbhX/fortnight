@@ -115,11 +115,11 @@ fn latest_due_week(
     day: Weekday,
     time: Time,
 ) -> Option<WeekRef> {
-    let week = week_containing(now.date(), week_start);
-    let due_day = week
-        .start
-        .checked_add(i64::from(week_start.until(day)).days())
-        .ok()?;
+    // Find the most recent scheduled weekday first. A time-zone change
+    // can push its due moment into the following calendar week.
+    let back = now.date().weekday().since(day);
+    let due_day = now.date().checked_sub(i64::from(back).days()).ok()?;
+    let week = week_containing(due_day, week_start);
     // `to_zoned_datetime` uses the "compatible" strategy: a time in a DST
     // gap moves forward, an ambiguous time takes the earlier instant.
     let due = due_day
@@ -363,6 +363,26 @@ mod tests {
         let after = utc_in("2026-03-06T21:00:00Z", ny);
         assert_eq!(due_reports(&before, &s, &[]), vec![summary(prev.prev())]);
         assert_eq!(due_reports(&after, &s, &[]), vec![summary(prev)]);
+    }
+
+    #[test]
+    fn a_skipped_friday_can_shift_the_due_time_into_the_next_week() {
+        // Apia skipped Friday 30 December. The compatible resolution of
+        // Friday 16:00 is Saturday 16:00, already the next calendar week.
+        let s = Schedule {
+            week_start: Weekday::Saturday,
+            ..Schedule::default()
+        };
+        let before = zoned("2011-12-31T15:59:59[Pacific/Apia]");
+        let after = zoned("2011-12-31T16:00:00[Pacific/Apia]");
+        assert_eq!(
+            due_reports(&before, &s, &[]),
+            vec![summary(week(2011, 12, 17))]
+        );
+        assert_eq!(
+            due_reports(&after, &s, &[]),
+            vec![summary(week(2011, 12, 24))]
+        );
     }
 
     #[test]
