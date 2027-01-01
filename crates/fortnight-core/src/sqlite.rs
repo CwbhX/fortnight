@@ -615,6 +615,156 @@ impl SqliteStore {
         Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate).map_err(db)
     }
 
+    // Acquire the write lock before checking the version. A CLI write
+    // cannot slip between the check and the mutation, even if two edits
+    // have the same timestamp (for instance under --today).
+    fn write_tx_at_version(&self, version: Option<i64>) -> StoreResult<Transaction<'_>> {
+        let tx = self.write_tx()?;
+        if let Some(expected) = version
+            && self.data_version()? != expected
+        {
+            return Err(StoreError::Db(
+                "The data changed in another window. Review the latest changes and try again."
+                    .into(),
+            ));
+        }
+        Ok(tx)
+    }
+
+    /// Like [`Store::update_task`], optionally requiring the same external
+    /// data version that the caller used to prepare the change.
+    pub fn update_task_at_version(&self, task: &Task, version: Option<i64>) -> StoreResult<()> {
+        let tx = self.write_tx_at_version(version)?;
+        let old = query_task(&tx, task.id)?.ok_or(StoreError::TaskNotFound(task.id))?;
+
+        let mut events = Vec::new();
+        if old.due_on != task.due_on {
+            events.push(EventKind::DueChanged {
+                from: old.due_on,
+                to: task.due_on,
+            });
+        }
+        if old.planned_for != task.planned_for {
+            events.push(EventKind::PlannedChanged {
+                from: old.planned_for,
+                to: task.planned_for,
+            });
+        }
+        let fields: Vec<String> = [
+            ("title", old.title != task.title),
+            ("notes", old.notes != task.notes),
+            ("project", old.project != task.project),
+            ("estimate", old.estimate_minutes != task.estimate_minutes),
+            ("priority", old.priority != task.priority),
+            ("private", old.private != task.private),
+            ("recurrence", old.recurrence != task.recurrence),
+        ]
+        .into_iter()
+        .filter(|(_, changed)| *changed)
+        .map(|(name, _)| name.to_string())
+        .collect();
+        if !fields.is_empty() {
+            events.push(EventKind::Edited { fields });
+        }
+        if events.is_empty() {
+            // Unchanged: no event, no `updated_at` bump.
+            return Ok(());
+        }
+
+        let now = ts_to_sql(self.now());
+        tx.execute(
+            "UPDATE tasks SET title = ?2, notes = ?3, project = ?4, due_on = ?5,
+                              planned_for = ?6, estimate_minutes = ?7, priority = ?8,
+                              private = ?9, updated_at = ?10, recurrence = ?11
+             WHERE id = ?1",
+            params![
+                task.id,
+                task.title,
+                task.notes,
+                task.project,
+                task.due_on.map(date_to_sql),
+                task.planned_for.map(date_to_sql),
+                task.estimate_minutes,
+                task.priority,
+                task.private,
+                now,
+                task.recurrence.map(Recurrence::as_str),
+            ],
+        )
+        .map_err(db)?;
+        for kind in &events {
+            insert_event(&tx, Some(task.id), &now, kind)?;
+        }
+        tx.commit().map_err(db)
+    }
+
+    /// Like [`Store::revert_task`], optionally requiring the same external
+    /// data version that the caller used to prepare the change.
+    pub fn revert_task_at_version(
+        &self,
+        before: &Task,
+        keep_up_to: EventId,
+        version: Option<i64>,
+    ) -> StoreResult<()> {
+        let t = before;
+        let tx = self.write_tx_at_version(version)?;
+        let changed = tx
+            .execute(
+                "UPDATE tasks SET title = ?2, notes = ?3, status = ?4, project = ?5,
+                                  due_on = ?6, planned_for = ?7, estimate_minutes = ?8,
+                                  priority = ?9, private = ?10, position = ?11,
+                                  created_at = ?12, updated_at = ?13, completed_at = ?14,
+                                  recurrence = ?15
+                 WHERE id = ?1",
+                params![
+                    t.id,
+                    t.title,
+                    t.notes,
+                    t.status.as_str(),
+                    t.project,
+                    t.due_on.map(date_to_sql),
+                    t.planned_for.map(date_to_sql),
+                    t.estimate_minutes,
+                    t.priority,
+                    t.private,
+                    t.position,
+                    ts_to_sql(t.created_at),
+                    ts_to_sql(t.updated_at),
+                    t.completed_at.map(ts_to_sql),
+                    t.recurrence.map(Recurrence::as_str),
+                ],
+            )
+            .map_err(db)?;
+        if changed == 0 {
+            return Err(StoreError::TaskNotFound(t.id));
+        }
+        tx.execute(
+            "DELETE FROM events WHERE task_id = ?1 AND id > ?2 AND kind <> 'log'",
+            params![t.id, keep_up_to],
+        )
+        .map_err(db)?;
+        tx.commit().map_err(db)
+    }
+
+    /// Like [`Store::delete_task`], optionally requiring the same external
+    /// data version that the caller used to prepare the change.
+    pub fn delete_task_at_version(
+        &self,
+        id: TaskId,
+        version: Option<i64>,
+    ) -> StoreResult<DeletedTask> {
+        let tx = self.write_tx_at_version(version)?;
+        let task = query_task(&tx, id)?.ok_or(StoreError::TaskNotFound(id))?;
+        let events = query_events(&tx, "WHERE task_id = ?1", [id])?;
+        // Events first: they reference the task.
+        tx.execute("DELETE FROM events WHERE task_id = ?1", [id])
+            .map_err(db)?;
+        tx.execute("DELETE FROM tasks WHERE id = ?1", [id])
+            .map_err(db)?;
+        tx.commit().map_err(db)?;
+        Ok(DeletedTask { task, events })
+    }
+
     fn report_by_id(&self, id: ReportId) -> StoreResult<Option<Report>> {
         self.conn
             .query_row(
@@ -697,68 +847,7 @@ impl Store for SqliteStore {
     }
 
     fn update_task(&self, task: &Task) -> StoreResult<()> {
-        let tx = self.write_tx()?;
-        let old = query_task(&tx, task.id)?.ok_or(StoreError::TaskNotFound(task.id))?;
-
-        let mut events = Vec::new();
-        if old.due_on != task.due_on {
-            events.push(EventKind::DueChanged {
-                from: old.due_on,
-                to: task.due_on,
-            });
-        }
-        if old.planned_for != task.planned_for {
-            events.push(EventKind::PlannedChanged {
-                from: old.planned_for,
-                to: task.planned_for,
-            });
-        }
-        let fields: Vec<String> = [
-            ("title", old.title != task.title),
-            ("notes", old.notes != task.notes),
-            ("project", old.project != task.project),
-            ("estimate", old.estimate_minutes != task.estimate_minutes),
-            ("priority", old.priority != task.priority),
-            ("private", old.private != task.private),
-            ("recurrence", old.recurrence != task.recurrence),
-        ]
-        .into_iter()
-        .filter(|(_, changed)| *changed)
-        .map(|(name, _)| name.to_string())
-        .collect();
-        if !fields.is_empty() {
-            events.push(EventKind::Edited { fields });
-        }
-        if events.is_empty() {
-            // Unchanged: no event, no `updated_at` bump.
-            return Ok(());
-        }
-
-        let now = ts_to_sql(self.now());
-        tx.execute(
-            "UPDATE tasks SET title = ?2, notes = ?3, project = ?4, due_on = ?5,
-                              planned_for = ?6, estimate_minutes = ?7, priority = ?8,
-                              private = ?9, updated_at = ?10, recurrence = ?11
-             WHERE id = ?1",
-            params![
-                task.id,
-                task.title,
-                task.notes,
-                task.project,
-                task.due_on.map(date_to_sql),
-                task.planned_for.map(date_to_sql),
-                task.estimate_minutes,
-                task.priority,
-                task.private,
-                now,
-                task.recurrence.map(Recurrence::as_str),
-            ],
-        )
-        .map_err(db)?;
-        for kind in &events {
-            insert_event(&tx, Some(task.id), &now, kind)?;
-        }
-        tx.commit().map_err(db)
+        self.update_task_at_version(task, None)
     }
 
     fn set_position(&self, id: TaskId, position: f64) -> StoreResult<()> {
@@ -872,16 +961,7 @@ impl Store for SqliteStore {
     }
 
     fn delete_task(&self, id: TaskId) -> StoreResult<DeletedTask> {
-        let tx = self.write_tx()?;
-        let task = query_task(&tx, id)?.ok_or(StoreError::TaskNotFound(id))?;
-        let events = query_events(&tx, "WHERE task_id = ?1", [id])?;
-        // Events first: they reference the task.
-        tx.execute("DELETE FROM events WHERE task_id = ?1", [id])
-            .map_err(db)?;
-        tx.execute("DELETE FROM tasks WHERE id = ?1", [id])
-            .map_err(db)?;
-        tx.commit().map_err(db)?;
-        Ok(DeletedTask { task, events })
+        self.delete_task_at_version(id, None)
     }
 
     fn restore_task(&self, deleted: &DeletedTask) -> StoreResult<()> {
@@ -928,44 +1008,7 @@ impl Store for SqliteStore {
     }
 
     fn revert_task(&self, before: &Task, keep_up_to: EventId) -> StoreResult<()> {
-        let t = before;
-        let tx = self.write_tx()?;
-        let changed = tx
-            .execute(
-                "UPDATE tasks SET title = ?2, notes = ?3, status = ?4, project = ?5,
-                                  due_on = ?6, planned_for = ?7, estimate_minutes = ?8,
-                                  priority = ?9, private = ?10, position = ?11,
-                                  created_at = ?12, updated_at = ?13, completed_at = ?14,
-                                  recurrence = ?15
-                 WHERE id = ?1",
-                params![
-                    t.id,
-                    t.title,
-                    t.notes,
-                    t.status.as_str(),
-                    t.project,
-                    t.due_on.map(date_to_sql),
-                    t.planned_for.map(date_to_sql),
-                    t.estimate_minutes,
-                    t.priority,
-                    t.private,
-                    t.position,
-                    ts_to_sql(t.created_at),
-                    ts_to_sql(t.updated_at),
-                    t.completed_at.map(ts_to_sql),
-                    t.recurrence.map(Recurrence::as_str),
-                ],
-            )
-            .map_err(db)?;
-        if changed == 0 {
-            return Err(StoreError::TaskNotFound(t.id));
-        }
-        tx.execute(
-            "DELETE FROM events WHERE task_id = ?1 AND id > ?2 AND kind <> 'log'",
-            params![t.id, keep_up_to],
-        )
-        .map_err(db)?;
-        tx.commit().map_err(db)
+        self.revert_task_at_version(before, keep_up_to, None)
     }
 
     fn delete_new_task(&self, id: TaskId) -> StoreResult<Option<DeletedTask>> {
@@ -2916,6 +2959,27 @@ mod tests {
         a.add_task(new_task("local")).unwrap();
         a.refresh_after_append(&mut events, version).unwrap();
         assert_eq!(events, all_events(&a));
+    }
+
+    #[test]
+    fn stale_edits_undo_and_redo_cannot_replace_external_changes() {
+        let tmp = TempDb::new("stale_edits");
+        let now = ts("2026-12-31T12:00:00Z");
+        let a = SqliteStore::open(&tmp.0).unwrap().at(now);
+        let b = SqliteStore::open(&tmp.0).unwrap().at(now);
+        let mut task = a.add_task(new_task("first")).unwrap();
+        let version = Some(a.data_version().unwrap());
+        task.title = "local".into();
+        a.update_task_at_version(&task, version).unwrap();
+        let mut external = task.clone();
+        external.private = true;
+        b.update_task(&external).unwrap();
+        let history = all_events(&b);
+        assert!(a.update_task_at_version(&task, version).is_err());
+        assert!(a.revert_task_at_version(&task, 0, version).is_err());
+        assert!(a.delete_task_at_version(task.id, version).is_err());
+        assert_eq!(a.get_task(task.id).unwrap(), Some(external));
+        assert_eq!(all_events(&a), history);
     }
 
     #[test]

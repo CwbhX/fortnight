@@ -115,6 +115,10 @@ fn reverted(before: &CoreTask, current: Option<&CoreTask>, keep_position: bool) 
 impl Ready {
     /// Takes back the last change (Ctrl/Cmd+Z).
     pub(super) fn undo(&mut self) {
+        self.sync_external_changes();
+        if self.last_data_version.is_none() {
+            return;
+        }
         let Some(last) = self.undo.pop() else {
             return;
         };
@@ -168,6 +172,10 @@ impl Ready {
 
     /// Re-applies the last undone change (Shift+Ctrl/Cmd+Z or Ctrl+Y).
     pub(super) fn redo(&mut self) {
+        self.sync_external_changes();
+        if self.last_data_version.is_none() {
+            return;
+        }
         let Some(entry) = self.undo.pop_redo() else {
             return;
         };
@@ -186,7 +194,10 @@ impl Ready {
                 let mut removed = Vec::new();
                 let mut failed = None;
                 for &id in ids {
-                    match self.store.delete_task(id) {
+                    match self
+                        .store
+                        .delete_task_at_version(id, self.last_data_version)
+                    {
                         Ok(d) => removed.push(d),
                         Err(e) => {
                             failed = Some(e.to_string());
@@ -241,7 +252,7 @@ impl Ready {
             .ok_or_else(|| format!("task {} no longer exists", before.id))?;
         let target = reverted(before, Some(&after), keep_position);
         self.store
-            .revert_task(&target, last_event)
+            .revert_task_at_version(&target, last_event, self.last_data_version)
             .map_err(|e| e.to_string())?;
         let respawn = spawned.and_then(|sid| self.store.delete_new_task(sid).ok().flatten());
         Ok(Redo::Change {
@@ -265,7 +276,9 @@ impl Ready {
             .ok_or_else(|| format!("task {} no longer exists", after.id))?;
         let last_event = self.events.iter().map(|e| e.id).max().unwrap_or(0);
         let target = reverted(after, Some(&before), keep_position);
-        self.store.update_task(&target).map_err(|e| e.to_string())?;
+        self.store
+            .update_task_at_version(&target, self.last_data_version)
+            .map_err(|e| e.to_string())?;
         if target.status != before.status {
             self.store
                 .set_status(target.id, target.status)
@@ -343,7 +356,12 @@ impl Ready {
     /// the store refused it (the error is shown).
     pub(super) fn update_task(&mut self, task: &CoreTask) -> bool {
         let undo = self.snapshot(task.id, true);
-        let saved = match self.store.update_task(task) {
+        let Some(version) = self.last_data_version else {
+            self.sync_external_changes();
+            self.error = Some("Could not verify the task. Review it and save again.".into());
+            return false;
+        };
+        let saved = match self.store.update_task_at_version(task, Some(version)) {
             Ok(()) => {
                 if let Some(undo) = undo {
                     self.undo.remember(undo);
@@ -355,7 +373,9 @@ impl Ready {
                 false
             }
         };
-        self.reload_after_append();
+        if saved || !self.sync_external_changes() {
+            self.reload_after_append();
+        }
         saved
     }
 
@@ -452,16 +472,17 @@ impl Ready {
         !self.day_view.notes_pending()
     }
 
-    /// Saves a day's notes: its free-standing log lines are replaced by one
+    /// Saves a day's notes: the log lines that the editor showed are replaced by one
     /// holding `notes` (none if it is empty), stamped when the first of
     /// them was, else now on today, else noon on that day. Nothing is
     /// written when they already say the same. `false` if the store refused
     /// them (the error is shown).
     pub(crate) fn save_notes(&mut self, day: Date, notes: &str) -> bool {
+        let shown = self.day_view.note_ids(day);
         let old: Vec<(EventId, Timestamp, &str)> = self
             .events
             .iter()
-            .filter(|e| e.task_id.is_none() && self.tz.to_datetime(e.at).date() == day)
+            .filter(|e| shown.contains(&e.id))
             .filter_map(|e| Some((e.id, e.at, e.log_text()?.trim_end())))
             .collect();
         let at = match old.first() {
@@ -479,6 +500,8 @@ impl Ready {
             .collect::<Vec<_>>()
             .join("\n");
         if same == notes {
+            // An unchanged draft can still have hidden newer log lines.
+            self.must_refresh = true;
             return true;
         }
         let ids: Vec<EventId> = old.iter().map(|(id, _, _)| *id).collect();

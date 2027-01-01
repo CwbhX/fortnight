@@ -705,10 +705,12 @@ mod tests {
 
         let logs = vec![
             LogLine {
+                id: 1,
                 date: date(2026, 11, 25),
                 text: "Met with design team about onboarding flow".into(),
             },
             LogLine {
+                id: 2,
                 date: date(2026, 11, 24),
                 text: "Reviewed SQLite query plans".into(),
             },

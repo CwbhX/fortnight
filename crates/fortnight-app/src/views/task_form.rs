@@ -59,6 +59,9 @@ fn priority_level(p: Priority) -> Priority {
 /// The in-place edit form for one task.
 #[derive(Debug, Clone)]
 pub struct EditForm {
+    /// The task before typing began. A refresh can change the stored task
+    /// while this form remains open.
+    original: Box<Task>,
     pub id: TaskId,
     pub title: String,
     pub project: String,
@@ -105,6 +108,7 @@ impl EditForm {
             .unwrap_or_default();
         let (subtasks, text) = split_notes(&task.notes);
         Self {
+            original: Box::new(task.clone()),
             id: task.id,
             title: task.title.clone(),
             project: task.project.clone().unwrap_or_default(),
@@ -130,25 +134,68 @@ impl EditForm {
         }
     }
 
-    /// Builds the updated task from the form, or an error message.
-    ///
-    /// An unchanged estimate is not re-parsed; a typed subtask not yet added
-    /// is added.
+    /// Applies just the fields edited here to the latest copy of the task.
+    /// A conflicting edit leaves the form open, including unsaved typing.
     pub fn apply(&self, task: &Task) -> Result<Task, String> {
+        let old = &self.original;
+        let mut out = task.clone();
         let title = self.title.trim();
         if title.is_empty() {
             return Err("The title can't be empty.".to_string());
         }
+        if self.title != old.title {
+            merge_field("title", &old.title, title.to_owned(), &mut out.title)?;
+        }
+        if self.project != old.project.as_deref().unwrap_or_default() {
+            let project = self.project.trim().trim_start_matches('#').trim();
+            merge_field(
+                "project",
+                &old.project,
+                (!project.is_empty()).then(|| project.to_owned()),
+                &mut out.project,
+            )?;
+        }
+        merge_field("deadline", &old.due_on, self.due, &mut out.due_on)?;
+        merge_field(
+            "planned day",
+            &old.planned_for,
+            self.planned,
+            &mut out.planned_for,
+        )?;
+        merge_field(
+            "privacy setting",
+            &old.private,
+            self.private,
+            &mut out.private,
+        )?;
+        merge_field(
+            "repeat schedule",
+            &old.recurrence,
+            self.recurrence,
+            &mut out.recurrence,
+        )?;
+
+        // Keep an old `!!!` unless the priority was changed.
+        if self.priority != priority_level(old.priority) {
+            merge_field("priority", &old.priority, self.priority, &mut out.priority)?;
+        }
         let estimate = self.estimate.trim();
-        let estimate_minutes = if estimate.is_empty() {
-            None
-        } else if estimate == self.original_estimate.trim() {
-            task.estimate_minutes
-        } else {
-            Some(parse::parse_estimate(estimate).ok_or_else(|| {
-                format!("Can't read \"{estimate}\" as an estimate. Try 30m, 2h or 1h30m.")
-            })?)
-        };
+        if estimate != self.original_estimate.trim() {
+            let minutes = if estimate.is_empty() {
+                None
+            } else {
+                Some(parse::parse_estimate(estimate).ok_or_else(|| {
+                    format!("Can't read \"{estimate}\" as an estimate. Try 30m, 2h or 1h30m.")
+                })?)
+            };
+            merge_field(
+                "estimate",
+                &old.estimate_minutes,
+                minutes,
+                &mut out.estimate_minutes,
+            )?;
+        }
+
         let mut subtasks = self.subtasks.clone();
         let typed = self.new_subtask.trim();
         if !typed.is_empty() {
@@ -158,35 +205,40 @@ impl EditForm {
             });
         }
         let text = self.notes.text().trim().to_string();
-        let notes = if (subtasks.as_slice(), text.as_str())
-            == (
+        if (subtasks.as_slice(), text.as_str())
+            != (
                 self.original_split.0.as_slice(),
                 self.original_split.1.as_str(),
-            ) {
-            task.notes.clone()
-        } else {
-            join_notes(&subtasks, &text)
-        };
-        // Keep an old `!!!` unless the priority was changed.
-        let priority = if self.priority == priority_level(task.priority) {
-            task.priority
-        } else {
-            self.priority
-        };
-        let project = self.project.trim().trim_start_matches('#').trim();
-        Ok(Task {
-            title: title.to_string(),
-            project: (!project.is_empty()).then(|| project.to_string()),
-            due_on: self.due,
-            planned_for: self.planned,
-            estimate_minutes,
-            priority,
-            private: self.private,
-            recurrence: self.recurrence,
-            notes,
-            ..task.clone()
-        })
+            )
+        {
+            merge_field(
+                "notes",
+                &old.notes,
+                join_notes(&subtasks, &text),
+                &mut out.notes,
+            )?;
+        }
+        Ok(out)
     }
+}
+
+/// Keep external changes unless the form also changed this field to a different value.
+fn merge_field<T: PartialEq>(
+    name: &str,
+    original: &T,
+    edited: T,
+    current: &mut T,
+) -> Result<(), String> {
+    if edited == *original || edited == *current {
+        return Ok(());
+    }
+    if current != original {
+        return Err(format!(
+            "The {name} changed elsewhere. Copy your edits, then close and reopen this task to review the changes."
+        ));
+    }
+    *current = edited;
+    Ok(())
 }
 
 /// The distinct projects of open tasks, sorted case-insensitively.
@@ -233,11 +285,7 @@ impl EditForm {
         } else {
             self.planned.or(Some(day))
         };
-        let base = Task {
-            planned_for,
-            ..Task::default()
-        };
-        let t = self.apply(&base)?;
+        let t = self.apply(&self.original)?;
         Ok(NewTask {
             title: t.title,
             notes: t.notes,
@@ -845,6 +893,52 @@ mod tests {
     fn with_status(mut t: Task, status: TaskStatus) -> Task {
         t.status = status;
         t
+    }
+
+    #[test]
+    fn apply_preserves_external_edits_to_untouched_fields() {
+        let original = task(1, "Draft", None);
+        let mut form = EditForm::from_task(&original);
+        let latest = Task {
+            title: "From CLI".into(),
+            project: Some("Ops".into()),
+            due_on: Some(date(2026, 11, 20)),
+            planned_for: Some(today()),
+            estimate_minutes: Some(45),
+            priority: 3,
+            private: true,
+            recurrence: Some(Recurrence::Weekly),
+            notes: "Updated elsewhere".into(),
+            ..original
+        };
+        assert_eq!(form.apply(&latest).unwrap(), latest);
+
+        form.handle(&Message::EditTitle("Renamed".into()), today());
+        let mut latest = latest;
+        latest.title = "Draft".into();
+        assert_eq!(
+            form.apply(&latest).unwrap(),
+            Task {
+                title: "Renamed".into(),
+                ..latest
+            }
+        );
+    }
+
+    #[test]
+    fn apply_rejects_conflicting_changes_but_accepts_identical_edits() {
+        let original = task(1, "Draft", None);
+        let mut form = EditForm::from_task(&original);
+        form.handle(&Message::EditEstimate("1h".into()), today());
+        let mut latest = original;
+        latest.estimate_minutes = Some(45);
+        assert!(form.apply(&latest).unwrap_err().contains("estimate"));
+        latest.estimate_minutes = Some(60);
+        assert_eq!(form.apply(&latest).unwrap(), latest);
+
+        latest.notes = "A new note".into();
+        form.handle(&Message::EditNewSubtask("Call Alex".into()), today());
+        assert!(form.apply(&latest).unwrap_err().contains("notes"));
     }
 
     #[test]

@@ -79,9 +79,10 @@
 //! last moment before quitting.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use fortnight_core::domain::{NewTask, Priority, Recurrence, Task, TaskId, TaskStatus};
+use fortnight_core::domain::{EventId, NewTask, Priority, Recurrence, Task, TaskId, TaskStatus};
 use fortnight_core::notes::subtask_counts;
 use fortnight_core::order;
 use fortnight_core::parse;
@@ -247,6 +248,7 @@ pub struct Recommended {
 /// A free-standing log line, as the view needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogLine {
+    pub id: EventId,
     /// The local date it was written on.
     pub date: Date,
     pub text: String,
@@ -602,7 +604,25 @@ impl DayView {
     /// if it moved into a collapsed section, that section opens. When the
     /// selected task leaves the visible rows, the selection moves to the
     /// next row that was below it (or above it, at the end), or none.
-    pub fn load(&mut self, data: DayData) {
+    pub fn load(&mut self, mut data: DayData) {
+        // Keep the logs each draft was based on until it is saved. A
+        // refresh may bring in CLI entries that the editor never showed.
+        if self.notes_pending()
+            && let Some(old) = &self.data
+            && old.logs != data.logs
+        {
+            let mut pending: HashSet<_> = self.notes_left.iter().map(|(day, _)| *day).collect();
+            if self.notes_edited.is_some() {
+                pending.insert(old.day);
+            }
+            data.logs.retain(|line| !pending.contains(&line.date));
+            data.logs.extend(
+                old.logs
+                    .iter()
+                    .filter(|line| pending.contains(&line.date))
+                    .cloned(),
+            );
+        }
         if self.data.as_ref() == Some(&data) {
             return;
         }
@@ -1163,6 +1183,16 @@ impl DayView {
         self.editing
             .as_ref()
             .map(|f| (f.id, f.title.clone(), f.notes.text()))
+    }
+
+    /// Only the log rows shown before typing may be replaced by the draft.
+    pub fn note_ids(&self, day: Date) -> HashSet<EventId> {
+        self.data
+            .iter()
+            .flat_map(|data| &data.logs)
+            .filter(|line| line.date == day)
+            .map(|line| line.id)
+            .collect()
     }
 
     /// Whether some day's notes have unsaved typing (`main.rs` then checks
@@ -2534,6 +2564,24 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_edit_keeps_the_form_open_on_save_and_card_switch() {
+        let mut first = task(1, "Draft", Some(today()));
+        let second = task(2, "Next", Some(today()));
+        let mut view = loaded(vec![first.clone(), second.clone()]);
+        view.update(Message::Expand(1));
+        view.update(Message::EditTitle("My draft".into()));
+        first.title = "Edited elsewhere".into();
+        view.load(data_for(today(), vec![first, second]));
+        for action in [Message::Save, Message::Expand(2)] {
+            assert_eq!(view.update(action), Action::None);
+            let form = view.editing.as_ref().unwrap();
+            assert_eq!(form.id, 1);
+            assert_eq!(form.title, "My draft");
+            assert!(form.error.as_deref().unwrap().contains("title"));
+        }
+    }
+
+    #[test]
     fn edit_form_round_trip() {
         let mut t = task(4, "Old", Some(date(2026, 11, 20)));
         t.planned_for = Some(date(2026, 11, 18));
@@ -2834,6 +2882,7 @@ mod tests {
             .unwrap();
         let mut data = data_for(today(), vec![]);
         data.logs = vec![LogLine {
+            id: 1,
             date: day,
             text: saved.trim().to_string(),
         }];
@@ -2905,6 +2954,7 @@ mod tests {
             .unwrap();
         let mut data = data_for(today(), vec![]);
         data.logs = vec![LogLine {
+            id: 1,
             date: day,
             text: saved.trim().to_string(),
         }];
@@ -2915,15 +2965,16 @@ mod tests {
     #[test]
     fn todays_notes_load_and_save_after_a_pause() {
         let mut data = data_for(today(), vec![]);
-        let line = |date, text: &str| LogLine {
+        let line = |id, date, text: &str| LogLine {
+            id,
             date,
             text: text.into(),
         };
         // Old side work lines become lines of the notes; other days' don't.
         data.logs = vec![
-            line(today(), "helped Sam"),
-            line(date(2026, 11, 15), "Sunday"),
-            line(today(), "standup ran long"),
+            line(1, today(), "helped Sam"),
+            line(2, date(2026, 11, 15), "Sunday"),
+            line(3, today(), "standup ran long"),
         ];
         let mut view = DayView::new();
         view.load(data.clone());
@@ -2975,6 +3026,38 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_draft_only_replaces_the_logs_it_was_based_on() {
+        let mut view = DayView::new();
+        let mon = today();
+        let tue = date(2026, 11, 17);
+        let mut data = data_for(mon, vec![]);
+        data.logs.push(LogLine {
+            id: 1,
+            date: mon,
+            text: "original".into(),
+        });
+        view.load(data.clone());
+        view.update(Message::EditDayNotes(rich_notes::Action::Insert(
+            "edit".into(),
+        )));
+        data.day = tue;
+        data.logs.push(LogLine {
+            id: 2,
+            date: mon,
+            text: "added by CLI".into(),
+        });
+        view.load(data.clone());
+        assert_eq!(view.note_ids(mon), HashSet::from([1]));
+        data.day = mon;
+        view.load(data.clone());
+        assert_eq!(view.note_ids(mon), HashSet::from([1]));
+        let _ = view.flush_notes();
+        view.load(data);
+        assert_eq!(view.note_ids(mon), HashSet::from([1, 2]));
+        assert!(view.notes.text().contains("added by CLI"));
+    }
+
+    #[test]
     fn notes_left_on_several_days_are_all_kept_until_saved() {
         let on = |day: Date| data_for(day, vec![]);
         let type_ = |view: &mut DayView, text: &str| {
@@ -3022,6 +3105,7 @@ mod tests {
     fn view_builds_in_every_state() {
         let mut data = data_for(today(), mixed());
         data.logs = vec![LogLine {
+            id: 1,
             date: today(),
             text: "side".into(),
         }];

@@ -577,6 +577,9 @@ impl Ready {
         if Some(version) == self.last_data_version {
             return false;
         }
+        // Undo stores whole rows and history cutoffs. They are no longer
+        // safe after a different connection commits changes.
+        self.undo = UndoStack::default();
         self.last_data_version = Some(version);
         if let Ok(settings) = self.store.load_settings() {
             theme::set_accent(settings.accent);
@@ -1162,7 +1165,14 @@ mod tests {
             .update(day::Message::EditDayNotes(rich_notes::Action::Insert(
                 "Last minute note".into(),
             )));
-        assert!(export(&mut app).contains("Last minute note"));
+        // A focus refresh can discover a CLI log while the editor still
+        // holds a draft based on the previous list of logs.
+        other.add_log(None, "Concurrent CLI log").unwrap();
+        assert!(app.sync_external_changes());
+        app.refresh();
+        let content = export(&mut app);
+        assert!(content.contains("Last minute note"));
+        assert!(content.contains("Concurrent CLI log"));
         assert!(!app.day_view.notes_pending());
         drop(other);
         drop(app);
@@ -1188,7 +1198,10 @@ mod tests {
                 "important".into(),
             )));
         // The cached log no longer exists, so SQLite rejects its replacement.
-        app.store.delete_log(old.id).unwrap();
+        let other = SqliteStore::open(&datadir::db_path(&dir)).unwrap();
+        other
+            .replace_logs(&[old.id], Some("written elsewhere"), old.at)
+            .unwrap();
         let first = app.update(Message::CloseRequested);
         assert_eq!(first.units(), 0);
         assert!(app.error.is_some());
@@ -1196,8 +1209,70 @@ mod tests {
         let retry = app.update(Message::CloseRequested);
         assert!(retry.units() > 0);
         assert!(!app.day_view.notes_pending());
-        assert_eq!(app.events.len(), 1);
-        assert!(app.events[0].log_text().unwrap().contains("important"));
+        let saved = other.export_snapshot().unwrap().events;
+        assert_eq!(saved.len(), 2);
+        assert!(
+            saved
+                .iter()
+                .any(|e| e.log_text() == Some("written elsewhere"))
+        );
+        assert!(
+            saved
+                .iter()
+                .any(|e| e.log_text().unwrap().contains("important"))
+        );
+        drop(other);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn undo_and_redo_do_not_rewind_another_connections_changes() {
+        use fortnight_core::domain::{NewTask, TaskStatus};
+        let dir = std::env::temp_dir().join(format!(
+            "fortnight-undo-{}-{}",
+            std::process::id(),
+            Timestamp::now().as_nanosecond()
+        ));
+        let mut app = Ready::open_in(dir.clone()).unwrap();
+        app.settings_open = false;
+        app.search_open = false;
+        let other = SqliteStore::open(&datadir::db_path(&dir)).unwrap();
+        let task = app
+            .store
+            .add_task(NewTask {
+                title: "before".into(),
+                ..NewTask::default()
+            })
+            .unwrap();
+        app.reload_tasks();
+        app.set_status(task.id, TaskStatus::Doing);
+        let mut external = other.get_task(task.id).unwrap().unwrap();
+        external.title = "external edit".into();
+        other.update_task(&external).unwrap();
+        let events = other.task_events(task.id).unwrap();
+        assert!(app.sync_external_changes());
+        let _ = app.shortcut(Shortcut::Undo);
+        assert_eq!(other.task_events(task.id).unwrap(), events);
+        assert_eq!(
+            other.get_task(task.id).unwrap().unwrap().title,
+            "external edit"
+        );
+
+        // A second edit arrives after undo, before a focus or timer refresh.
+        app.set_status(task.id, TaskStatus::Done);
+        let _ = app.shortcut(Shortcut::Undo);
+        assert_eq!(
+            other.get_task(task.id).unwrap().unwrap().status,
+            TaskStatus::Doing
+        );
+        external.private = true;
+        other.update_task(&external).unwrap();
+        let _ = app.shortcut(Shortcut::Redo);
+        let task = other.get_task(task.id).unwrap().unwrap();
+        assert!(task.private);
+        assert_eq!(task.status, TaskStatus::Doing);
+        drop(other);
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }

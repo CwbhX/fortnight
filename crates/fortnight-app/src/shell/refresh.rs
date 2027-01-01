@@ -176,6 +176,7 @@ impl Ready {
             .filter(|e| e.task_id.is_none())
             .filter_map(|e| {
                 Some(LogLine {
+                    id: e.id,
                     date: self.tz.to_datetime(e.at).date(),
                     text: e.log_text()?.to_string(),
                 })

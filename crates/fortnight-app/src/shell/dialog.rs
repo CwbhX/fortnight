@@ -70,7 +70,9 @@ impl Ready {
             }
             (day::Message::Save, Some(id)) => {
                 let Some(task) = self.tasks.iter().find(|t| t.id == id).cloned() else {
-                    self.dialog = None;
+                    dialog.form.error = Some(
+                        "This task was deleted elsewhere. Copy your edits before closing.".into(),
+                    );
                     return Task::none();
                 };
                 match dialog.form.apply(&task) {
@@ -93,5 +95,43 @@ impl Ready {
             _ => {}
         }
         Task::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fortnight_core::{datadir, domain::NewTask, sqlite::SqliteStore, store::Store};
+
+    #[test]
+    fn save_keeps_the_draft_when_another_process_removed_the_task() {
+        let dir = std::env::temp_dir().join(format!(
+            "fortnight-dialog-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        let mut app = Ready::open_in(dir.clone()).unwrap();
+        let task = app
+            .store
+            .add_task(NewTask {
+                title: "Draft".into(),
+                ..NewTask::default()
+            })
+            .unwrap();
+        app.reload_tasks();
+        let _ = app.open_edit(task.id);
+        let _ = app.dialog_message(day::Message::EditTitle("Keep my draft".into()));
+
+        let other = SqliteStore::open(&datadir::db_path(&dir)).unwrap();
+        other.delete_task(task.id).unwrap();
+        assert!(app.sync_external_changes());
+        let _ = app.dialog_message(day::Message::Save);
+        let form = &app.dialog.as_ref().unwrap().form;
+        assert_eq!(form.title, "Keep my draft");
+        assert!(form.error.is_some());
+        assert!(other.list_tasks().unwrap().is_empty());
+        drop(other);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
