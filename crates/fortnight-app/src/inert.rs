@@ -88,22 +88,28 @@ mod tests {
     use iced::advanced::Shell;
     use iced::advanced::clipboard;
     use iced::widget::{checkbox, container, mouse_area, space, stack};
-    use iced::{Event, Point, Theme};
+    use iced::{Event, Point};
 
     /// A layer of checkboxes over a mouse area: the area still sees the
     /// pointer, and the click lands on it.
     #[test]
     fn the_pointer_goes_through() {
+        let renderer = crate::test_renderer();
         let under = mouse_area(container(space()).width(100).height(100)).on_release(1);
         let over = inert(container(checkbox(false).on_toggle(|_| 2)).width(100));
-        let mut el: Element<'_, i32, Theme, ()> = stack![under, over].into();
+        let mut el: Element<'_, i32> = stack![under, over].into();
         let mut tree = Tree::new(&el);
         let limits = layout::Limits::new(Size::ZERO, Size::new(100.0, 100.0));
-        let node = el.as_widget_mut().layout(&mut tree, &(), &limits);
+        let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
         let at = mouse::Cursor::Available(Point::new(5.0, 5.0));
         assert_eq!(
-            el.as_widget()
-                .mouse_interaction(&tree, Layout::new(&node), at, &node.bounds(), &()),
+            el.as_widget().mouse_interaction(
+                &tree,
+                Layout::new(&node),
+                at,
+                &node.bounds(),
+                &renderer
+            ),
             mouse::Interaction::None
         );
         let mut messages = Vec::new();
@@ -120,7 +126,7 @@ mod tests {
                 &event,
                 Layout::new(&node),
                 at,
-                &(),
+                &renderer,
                 &mut clip,
                 &mut shell,
                 &node.bounds(),

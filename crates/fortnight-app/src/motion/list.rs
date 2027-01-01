@@ -546,10 +546,9 @@ impl<'a, M: 'a, T: 'a, R: renderer::Renderer + 'a> From<List<'a, M, T, R>>
 mod tests {
     use super::super::tests::Stage;
     use super::*;
-    use iced::Theme;
     use iced::widget::space;
 
-    type El<'a> = Element<'a, (), Theme, ()>;
+    type El<'a> = Element<'a, ()>;
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
@@ -744,7 +743,7 @@ mod tests {
             &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             Layout::new(&stage.node),
             mouse::Cursor::Available(Point::new(20.0, 20.0)),
-            &(),
+            &stage.renderer,
             &mut clipboard::Null,
             &mut shell,
             &Rectangle::with_size(Size::new(400.0, 300.0)),

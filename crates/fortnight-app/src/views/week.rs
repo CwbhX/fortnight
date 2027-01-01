@@ -1039,18 +1039,18 @@ mod tests {
     fn columns_have_a_minimum_height() {
         use iced::advanced::layout::Limits;
         use iced::advanced::widget::Tree;
+        let renderer = crate::test_renderer();
         let grid = |content: f32| {
-            let contents: Row<'_, (), Theme, ()> = Row::new()
+            let contents: Row<'_, ()> = Row::new()
                 .push(container(space().height(content)).width(Fill))
                 .push(container(space().height(10)).width(Fill));
             let backgrounds = Row::new()
                 .push(container(space()).width(Fill).height(Fill))
                 .push(container(space()).width(Fill).height(Fill));
-            let mut el: iced::Element<'_, (), Theme, ()> =
-                column_grid(contents, backgrounds).into();
+            let mut el: iced::Element<'_, ()> = column_grid(contents, backgrounds).into();
             let mut tree = Tree::new(&el);
             let limits = Limits::new(iced::Size::ZERO, iced::Size::new(1000.0, f32::INFINITY));
-            let node = el.as_widget_mut().layout(&mut tree, &(), &limits);
+            let node = el.as_widget_mut().layout(&mut tree, &renderer, &limits);
             let under = &node.children()[0].children()[1];
             let heights: Vec<f32> = under.children().iter().map(|c| c.size().height).collect();
             (node.size().height, heights)

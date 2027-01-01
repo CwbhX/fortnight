@@ -220,12 +220,20 @@ mod tests {
     /// A stand-in for iced's menu: a fixed rectangle, as iced placed it.
     struct Placed(Rectangle);
 
-    impl overlay::Overlay<(), (), ()> for Placed {
-        fn layout(&mut self, _: &(), _: Size) -> layout::Node {
+    impl overlay::Overlay<(), (), iced::Renderer> for Placed {
+        fn layout(&mut self, _: &iced::Renderer, _: Size) -> layout::Node {
             layout::Node::new(self.0.size()).move_to(self.0.position())
         }
 
-        fn draw(&self, _: &mut (), _: &(), _: &renderer::Style, _: Layout<'_>, _: mouse::Cursor) {}
+        fn draw(
+            &self,
+            _: &mut iced::Renderer,
+            _: &(),
+            _: &renderer::Style,
+            _: Layout<'_>,
+            _: mouse::Cursor,
+        ) {
+        }
     }
 
     /// Where the menu ends up for a field whose bottom edge is at
@@ -235,9 +243,13 @@ mod tests {
             menu: overlay::Element::new(Box::new(Placed(menu))),
             field_bottom,
         };
-        overlay::Overlay::layout(&mut below, &(), Size::new(1000.0, 800.0))
-            .bounds()
-            .position()
+        overlay::Overlay::layout(
+            &mut below,
+            &crate::test_renderer(),
+            Size::new(1000.0, 800.0),
+        )
+        .bounds()
+        .position()
     }
 
     fn rect(y: f32, height: f32) -> Rectangle {
@@ -247,13 +259,18 @@ mod tests {
     /// Opens `field` (laid out 300 px wide at y = 500 in an 800 px tall
     /// window) with a click, and returns where its menu's first item is
     /// and the field's bottom edge.
-    fn open_at_500(mut field: Element<'_, String, iced::Theme, ()>) -> (f32, f32) {
+    fn open_at_500(mut field: Element<'_, String>) -> (f32, f32) {
         use iced::advanced::clipboard;
+        let renderer = crate::test_renderer();
         let window = Size::new(300.0, 800.0);
         let mut tree = Tree::new(&field);
         let node = field
             .as_widget_mut()
-            .layout(&mut tree, &(), &layout::Limits::new(Size::ZERO, window))
+            .layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, window),
+            )
             .move_to(Point::new(0.0, 500.0));
         let bottom = node.bounds().y + node.bounds().height;
         let viewport = Rectangle::new(Point::ORIGIN, window);
@@ -264,16 +281,22 @@ mod tests {
             &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             Layout::new(&node),
             mouse::Cursor::Available(Point::new(10.0, 510.0)),
-            &(),
+            &renderer,
             &mut clipboard::Null,
             &mut shell,
             &viewport,
         );
         let mut menu = field
             .as_widget_mut()
-            .overlay(&mut tree, Layout::new(&node), &(), &viewport, Vector::ZERO)
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
             .expect("the click opens the menu");
-        let mut placed = menu.as_overlay_mut().layout(&(), window);
+        let mut placed = menu.as_overlay_mut().layout(&renderer, window);
         // A group (a stack's) holds the menu as its child.
         while placed.children().len() == 1 && placed.size() == window {
             placed = placed.children()[0].clone();
@@ -281,8 +304,7 @@ mod tests {
         (placed.bounds().y, bottom)
     }
 
-    fn pick()
-    -> iced::widget::PickList<'static, String, Vec<String>, String, String, iced::Theme, ()> {
+    fn pick() -> iced::widget::PickList<'static, String, Vec<String>, String, String> {
         iced::widget::pick_list(
             vec!["a".to_string(), "b".to_string(), "c".to_string()],
             None,

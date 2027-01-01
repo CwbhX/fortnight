@@ -15,3 +15,13 @@ pub mod open_below;
 pub mod theme;
 pub mod top_bar;
 pub mod views;
+
+/// iced's unit renderer is only available with debug assertions enabled.
+/// Use the software backend so widget tests also run in release builds.
+#[cfg(test)]
+fn test_renderer() -> iced::Renderer {
+    iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(
+        theme::FONT,
+        iced::Pixels(theme::TEXT_BODY),
+    ))
+}

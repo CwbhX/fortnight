@@ -1987,7 +1987,7 @@ mod tests {
     use iced::widget::{row, space};
     use iced::{Point, Theme};
 
-    type El<'a> = Element<'a, (), Theme, ()>;
+    type El<'a> = Element<'a, ()>;
 
     const WINDOW: Size = Size::new(400.0, 300.0);
 
@@ -1998,6 +1998,7 @@ mod tests {
     /// A widget laid out in a 400 x 300 window, as iced keeps it between
     /// views: its state lives on while `set` swaps in a new view of it.
     pub(super) struct Stage<'a> {
+        pub renderer: iced::Renderer,
         pub element: El<'a>,
         pub tree: Tree,
         pub node: layout::Node,
@@ -2008,6 +2009,7 @@ mod tests {
     impl<'a> Stage<'a> {
         pub fn new(element: El<'a>) -> Self {
             let mut stage = Stage {
+                renderer: crate::test_renderer(),
                 tree: Tree::new(&element),
                 element,
                 node: layout::Node::default(),
@@ -2020,7 +2022,7 @@ mod tests {
         fn lay_out(&mut self) {
             self.node = self.element.as_widget_mut().layout(
                 &mut self.tree,
-                &(),
+                &self.renderer,
                 &layout::Limits::new(Size::ZERO, WINDOW),
             );
         }
@@ -2041,7 +2043,7 @@ mod tests {
                 &Event::Window(window::Event::RedrawRequested(now)),
                 Layout::new(&self.node),
                 mouse::Cursor::Unavailable,
-                &(),
+                &self.renderer,
                 &mut clipboard::Null,
                 &mut shell,
                 &Rectangle::with_size(WINDOW),
@@ -2058,7 +2060,7 @@ mod tests {
                     &Event::Window(window::Event::RedrawRequested(now)),
                     Layout::new(&self.node),
                     mouse::Cursor::Unavailable,
-                    &(),
+                    &self.renderer,
                     &mut clipboard::Null,
                     &mut shell,
                     &Rectangle::with_size(WINDOW),
@@ -2337,7 +2339,7 @@ mod tests {
                     &Event::Mouse(event),
                     Layout::new(&stage.node),
                     mouse::Cursor::Available(Point::new(10.0, 10.0)),
-                    &(),
+                    &stage.renderer,
                     &mut clipboard::Null,
                     &mut shell,
                     &Rectangle::with_size(WINDOW),
