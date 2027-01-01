@@ -587,6 +587,22 @@ impl Ready {
             self.settings = settings;
         }
         self.reload_tasks();
+        if self.dialog.is_none()
+            && let Some(mut form) = self.day_view.take_displaced_draft(&self.tasks)
+        {
+            let task = self.task(form.id);
+            form.error = Some(if task.is_none() {
+                "This task was deleted elsewhere. Copy your edits before closing.".into()
+            } else {
+                "This task moved off the day you were editing. Review your changes before saving."
+                    .into()
+            });
+            self.dialog = Some(TaskDialog {
+                day: task.and_then(CoreTask::day),
+                task: Some(form.id),
+                form,
+            });
+        }
         true
     }
 
@@ -760,17 +776,17 @@ impl Ready {
             Message::CloseRequested => {
                 // Flush any pending day notes before quitting so last-second
                 // typing is never lost.
-                if !self.flush_day_notes() {
-                    // Leave the window open with the save error and let the
-                    // usual autosave retry the days that failed.
-                    return Task::none();
+                if self.flush_day_notes() {
+                    if self.window_size != self.settings.window_size {
+                        let mut s = self.settings.clone();
+                        s.window_size = self.window_size;
+                        let _ = self.store.save_settings(&s);
+                    }
+                    return iced::exit();
                 }
-                if self.window_size != self.settings.window_size {
-                    let mut s = self.settings.clone();
-                    s.window_size = self.window_size;
-                    let _ = self.store.save_settings(&s);
-                }
-                return iced::exit();
+                // Retry failed days through autosave. Let the normal refresh
+                // pick up the new log IDs for any days that did save.
+                Task::none()
             }
             Message::NotesTick => {
                 // Saving reloads (and so refreshes); otherwise nothing changed.
@@ -1174,6 +1190,80 @@ mod tests {
         assert!(content.contains("Last minute note"));
         assert!(content.contains("Concurrent CLI log"));
         assert!(!app.day_view.notes_pending());
+        drop(other);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_close_refreshes_the_other_days_that_did_save() {
+        use fortnight_app::views::rich_notes::Action;
+        let dir = std::env::temp_dir().join(format!(
+            "fortnight-partial-close-{}-{}",
+            std::process::id(),
+            Timestamp::now().as_nanosecond()
+        ));
+        let mut app = Ready::open_in(dir.clone()).unwrap();
+        app.tab = Tab::Today;
+        let old = app.store.add_log(None, "original").unwrap();
+        app.selected = app.tz.to_datetime(old.at).date();
+        app.reload_tasks();
+        app.refresh();
+        let type_text = |app: &mut Ready, text: &str| {
+            let _ = app.update(Message::Day(day::Message::EditDayNotes(Action::Insert(
+                text.into(),
+            ))));
+        };
+        type_text(&mut app, "first");
+        let _ = app.update(Message::Top(top_bar::Message::Next));
+        type_text(&mut app, "second");
+
+        // The queued day fails to save, but the visible day succeeds.
+        let other = SqliteStore::open(&datadir::db_path(&dir)).unwrap();
+        other
+            .replace_logs(&[old.id], Some("other"), old.at)
+            .unwrap();
+        let _ = app.update(Message::CloseRequested);
+        assert!(app.day_view.notes_pending());
+        type_text(&mut app, "third");
+        assert!(app.flush_day_notes());
+        let saved = other.export_snapshot().unwrap().events;
+        assert_eq!(saved.len(), 3);
+        assert!(saved.iter().any(|e| e.log_text() == Some("secondthird")));
+        drop(other);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn matching_concurrent_replacement_does_not_duplicate_the_note() {
+        use fortnight_app::views::rich_notes::Action;
+        let dir = std::env::temp_dir().join(format!(
+            "fortnight-matching-note-{}-{}",
+            std::process::id(),
+            Timestamp::now().as_nanosecond()
+        ));
+        let mut app = Ready::open_in(dir.clone()).unwrap();
+        app.tab = Tab::Today;
+        let old = app.store.add_log(None, "original").unwrap();
+        app.selected = app.tz.to_datetime(old.at).date();
+        app.reload_tasks();
+        app.refresh();
+        app.day_view
+            .update(day::Message::EditDayNotes(Action::SelectAll));
+        app.day_view
+            .update(day::Message::EditDayNotes(Action::Insert(
+                "replacement".into(),
+            )));
+        let other = SqliteStore::open(&datadir::db_path(&dir)).unwrap();
+        let replacement = other
+            .replace_logs(&[old.id], Some("replacement"), old.at)
+            .unwrap()
+            .unwrap();
+        assert!(app.sync_external_changes());
+        app.refresh();
+        assert!(app.flush_day_notes());
+        assert_eq!(other.export_snapshot().unwrap().events, [replacement]);
         drop(other);
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();

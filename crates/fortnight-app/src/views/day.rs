@@ -1177,6 +1177,24 @@ impl DayView {
             .into()
     }
 
+    /// An external edit can move a card off screen. Give its unfinished
+    /// draft to the task dialog before the next load removes the row.
+    pub fn take_displaced_draft(&mut self, tasks: &[Task]) -> Option<EditForm> {
+        let data = self.data.as_ref()?;
+        let form = self.editing.as_ref()?;
+        let original = self.task(form.id)?;
+        let placement = tasks
+            .iter()
+            .find(|t| t.id == form.id)
+            .and_then(|t| section_of(t, data.day, data.today, &data.tz));
+        if !matches!(placement, None | Some(Section::Deleted))
+            || form.apply(original).is_ok_and(|edited| edited == *original)
+        {
+            return None;
+        }
+        self.editing.take()
+    }
+
     /// The open inline form's task, title and notes, for `main.rs`'s
     /// priority suggestion.
     pub fn form_text(&self) -> Option<(TaskId, String, String)> {

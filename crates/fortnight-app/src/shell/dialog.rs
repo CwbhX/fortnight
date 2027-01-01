@@ -104,6 +104,52 @@ mod tests {
     use fortnight_core::{datadir, domain::NewTask, sqlite::SqliteStore, store::Store};
 
     #[test]
+    fn external_changes_preserve_a_moved_draft_and_undo_of_a_later_add() {
+        use crate::{Shortcut, Tab};
+        let dir = std::env::temp_dir().join(format!(
+            "fortnight-move-{}-{}",
+            std::process::id(),
+            jiff::Timestamp::now().as_nanosecond()
+        ));
+        let mut app = Ready::open_in(dir.clone()).unwrap();
+        app.tab = Tab::Today;
+        app.settings_open = false;
+        app.search_open = false;
+        let mut task = app
+            .store
+            .add_task(NewTask {
+                title: "Before".into(),
+                ..NewTask::default()
+            })
+            .unwrap();
+        app.reload_tasks();
+        app.refresh();
+        app.day_view.update(day::Message::Expand(task.id));
+        app.day_view.update(day::Message::EditTitle("After".into()));
+        let other = SqliteStore::open(&datadir::db_path(&dir)).unwrap();
+        task.planned_for = Some(app.today().tomorrow().unwrap());
+        other.update_task(&task).unwrap();
+        assert!(app.sync_external_changes());
+        app.refresh();
+        assert_eq!(app.dialog.as_ref().unwrap().form.title, "After");
+        let _ = app.dialog_message(day::Message::Save);
+        let saved = other.get_task(task.id).unwrap().unwrap();
+        assert_eq!(saved.title, "After");
+        assert_eq!(saved.planned_for, task.planned_for);
+
+        other.add_log(None, "External note").unwrap();
+        assert!(app.add_task(NewTask {
+            title: "Undo this".into(),
+            ..NewTask::default()
+        }));
+        let _ = app.shortcut(Shortcut::Undo);
+        assert_eq!(other.list_tasks().unwrap(), vec![saved]);
+        drop(other);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn save_keeps_the_draft_when_another_process_removed_the_task() {
         let dir = std::env::temp_dir().join(format!(
             "fortnight-dialog-{}-{}",

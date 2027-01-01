@@ -338,6 +338,7 @@ impl Ready {
     /// Stores a new task, remembers it for undo, and reloads. `false` if the
     /// store refused it (the error is shown).
     pub(super) fn add_task(&mut self, new: fortnight_core::domain::NewTask) -> bool {
+        self.sync_external_changes();
         let added = match self.store.add_task(new) {
             Ok(task) => {
                 self.undo.remember(Undo::Added(task.id));
@@ -380,6 +381,7 @@ impl Ready {
     }
 
     pub(crate) fn set_status(&mut self, id: TaskId, status: TaskStatus) {
+        self.sync_external_changes();
         let before = self.task(id).cloned();
         let changed = before.as_ref().is_some_and(|t| t.status != status);
         let undo = self.snapshot(id, true);
@@ -412,6 +414,7 @@ impl Ready {
     /// going to the day it was planned for (out of sight). One undo puts
     /// both back.
     fn set_status_from_today(&mut self, id: TaskId, status: TaskStatus) {
+        self.sync_external_changes();
         let today = self.today();
         let replan = self
             .task(id)
@@ -442,6 +445,7 @@ impl Ready {
     /// Moves task `id` to `day` (a Week-tab drop): plans it on that day if it
     /// was elsewhere, and writes `positions`. Undo puts both back.
     pub(crate) fn move_task(&mut self, id: TaskId, day: Date, positions: &[(TaskId, f64)]) {
+        self.sync_external_changes();
         if let Some(task) = self.task(id).cloned() {
             // Undo puts the old position back too.
             let undo = self.snapshot(id, false);
@@ -499,7 +503,19 @@ impl Ready {
             .map(|(_, _, t)| *t)
             .collect::<Vec<_>>()
             .join("\n");
-        if same == notes {
+        // Another editor may have replaced the same rows with this very
+        // draft. Compare the whole day only when a displayed row vanished.
+        let already_saved = old.len() != shown.len()
+            && self
+                .events
+                .iter()
+                .filter(|e| e.task_id.is_none() && self.tz.to_datetime(e.at).date() == day)
+                .filter_map(|e| e.log_text().map(str::trim_end))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                == notes;
+        if same == notes || already_saved {
             // An unchanged draft can still have hidden newer log lines.
             self.must_refresh = true;
             return true;
@@ -579,13 +595,16 @@ impl Ready {
                 }
                 return Task::none();
             }
-            day::Action::Delete(id) => match self.store.delete_task(id) {
-                Ok(deleted) => {
-                    self.undo.remember(Undo::Deleted(vec![deleted]));
-                    Ok(())
+            day::Action::Delete(id) => {
+                self.sync_external_changes();
+                match self.store.delete_task(id) {
+                    Ok(deleted) => {
+                        self.undo.remember(Undo::Deleted(vec![deleted]));
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
                 }
-                Err(e) => Err(e),
-            },
+            }
             day::Action::Add(mut new) => {
                 // Quick add: no due date typed, so the setting's.
                 if self.settings.due_on_added_day && new.due_on.is_none() {
